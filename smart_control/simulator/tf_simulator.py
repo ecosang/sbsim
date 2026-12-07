@@ -1111,13 +1111,23 @@ class TFSimulator(simulator.SimulatorFlexibleGeometries):
       self._lwx_ifa_blocks = tuple(
           (
               tf.constant(indices, dtype=tf.int32),
-              tf.constant(ifa_inv, dtype=tf.float32),
+              tf.constant(ifa_inv, dtype=tf.float64),
           )
           for indices, ifa_inv in zip(
               building.radiative_enclosure_indices,
               building.ifa_inv_by_enclosure,
           )
       )
+      g_surf, wall_beta, air_weights = building.get_interior_surface_coupling()
+      self._t_lwx_node_flat = tf.constant(
+          building.lwx_node_flat_indices, dtype=tf.int32
+      )
+      self._t_lwx_g_surf = tf.constant(g_surf, dtype=tf.float64)
+      self._t_lwx_wall_beta = tf.constant(wall_beta, dtype=tf.float64)
+      self._t_lwx_air_flat = tf.constant(
+          building.lwx_surface_air_flat_indices, dtype=tf.int32
+      )
+      self._t_lwx_air_weights = tf.constant(air_weights, dtype=tf.float64)
     if self.include_interior_mass:
       self._initialize_interior_mass_tensors(building)
 
@@ -1387,55 +1397,11 @@ class TFSimulator(simulator.SimulatorFlexibleGeometries):
 
     return (t_temp_left, t_temp_right, t_temp_above, t_temp_below)
 
-  def _get_longwave_grid_terms(
-      self,
-      t_temp_interior_wall: tf.Tensor,
-      t_z: tf.Tensor,
+  def _eval_lwx_enclosures_tf(
+      self, t_temps: tf.Tensor
   ) -> tuple[tf.Tensor, tf.Tensor]:
-    r"""Splits the interior longwave exchange into a diagonal and a source.
-
-    The net radiative gain of enclosure node $i$ is
-    $q_i = \sum_j M_{ij} \sigma (T_j^4 - T_i^4)$ with $M = -\text{ifa\_inv}$ off
-    the diagonal. Because $a^4 - b^4 = (a^2 + b^2)(a + b)(a - b)$ exactly, this
-    can be rewritten without approximating anything as
-
-    $$q_i = \sum_j M_{ij} h_{ij} (T_j - T_i), \quad
-      h_{ij} = \sigma (T_i^2 + T_j^2)(T_i + T_j),$$
-
-    which separates into a term proportional to the CV's own unknown and a term
-    that is not. Moving the first onto the denominator instead of leaving the
-    whole of $q_i$ in the numerator is what makes the Picard sweep stable: with
-    $M_{ij} \ge 0$ and $h_{ij} > 0$ the added diagonal is exactly the sum of the
-    added numerator weights, so the update stays a convex combination of
-    temperatures and cannot run away. Left fully explicit, the same balance
-    diverges to NaN at large time steps. The fixed point is untouched, since
-    $T_i (d + \sum_j M_{ij} h_{ij}) = n + \sum_j M_{ij} h_{ij} T_j$ is just
-    $T_i d = n + q_i$ rearranged. $h_{ij}$ is the exact secant of $\sigma T^4$
-    between the two temperatures; the textbook $4 \sigma \bar{T}^3$ is its
-    $T_i \to T_j$ limit.
-
-    The off-diagonal coupling stays lagged at the last iterate. Making it
-    implicit would fill in the sparse five-point stencil used by the
-    matrix-free PCG operator, since $M$ is dense.
-
-    Args:
-      t_temp_interior_wall: enclosure temperatures [K] as a column, in the order
-        _get_input_tensors stacks them.
-      t_z: floor height $z$ [m].
-
-    Returns:
-      A pair of tensors shaped like the grid, both already multiplied by the
-      area the flux crosses. The first is the exchange coefficient
-      $A \sum_j M_{ij} h_{ij}$ [W/K] belonging on the denominator, the second
-      the driving power $A \sum_j M_{ij} h_{ij} T_j$ [W] belonging in the
-      numerator. Both are zero when radiative heat transfer is switched off.
-    """
-    zeros = tf.zeros_like(self._t_u)
-    if not self.include_radiative_heat_transfer:
-      return zeros, zeros
-
-    sigma = tf.constant(constants.STEFAN_BOLTZMANN_CONSTANT, dtype=tf.float32)
-    t_temps = tf.reshape(t_temp_interior_wall, [-1])
+    """Evaluates secant exchange terms per enclosure in TF (float64)."""
+    sigma = tf.constant(constants.STEFAN_BOLTZMANN_CONSTANT, dtype=tf.float64)
     t_coefficient = tf.zeros_like(t_temps)
     t_driving = tf.zeros_like(t_temps)
     for t_enclosure_indices, t_ifa_inv in self._lwx_ifa_blocks:
@@ -1443,7 +1409,7 @@ class TFSimulator(simulator.SimulatorFlexibleGeometries):
       t_exchange = tf.math.negative(
           tf.linalg.set_diag(
               t_ifa_inv,
-              tf.zeros(tf.shape(t_ifa_inv)[0], dtype=tf.float32),
+              tf.zeros(tf.shape(t_ifa_inv)[0], dtype=tf.float64),
           )
       )
       t_squared = tf.math.square(t_enclosure_temps)
@@ -1487,42 +1453,126 @@ class TFSimulator(simulator.SimulatorFlexibleGeometries):
       t_driving = tf.tensor_scatter_nd_update(
           t_driving, scatter_indices, t_enclosure_driving
       )
+    return t_coefficient, t_driving
 
-    # A mass node radiates at its own temperature but deposits its flux into
-    # the air CV sharing its coordinates, so T_i is not the unknown that CV
-    # solves for and its self term cannot move onto the denominator. Put it
-    # back into the source instead, which leaves that node exactly as explicit
-    # as it was before. Wall nodes are their own CV's unknown, so theirs moves.
-    t_is_wall = tf.constant(self._lwx_is_wall_node, dtype=tf.float32)
-    t_driving = tf.math.subtract(
-        t_driving,
-        tf.math.multiply(
-            tf.math.multiply(1.0 - t_is_wall, t_coefficient), t_temps
-        ),
+  def _get_longwave_grid_terms(
+      self,
+      t_temp_interior_wall: tf.Tensor,
+      t_z: tf.Tensor,
+      t_temp_grid: tf.Tensor | None = None,
+  ) -> tuple[tf.Tensor, tf.Tensor]:
+    """Computes surface-node-eliminated interior longwave grid terms."""
+    zeros = tf.zeros_like(self._t_u)
+    if not self.include_radiative_heat_transfer:
+      return zeros, zeros
+
+    t_temps = tf.cast(tf.reshape(t_temp_interior_wall, [-1]), tf.float64)
+    t_is_wall = tf.constant(self._lwx_is_wall_node, dtype=tf.float64)
+    area = tf.constant(
+        self.building.cv_size_cm / 100.0, dtype=tf.float64
+    ) * tf.cast(t_z, tf.float64)
+
+    if t_temp_grid is None:
+      t_coefficient, t_driving = self._eval_lwx_enclosures_tf(t_temps)
+      t_driving = tf.math.subtract(
+          t_driving,
+          tf.math.multiply(
+              tf.math.multiply(1.0 - t_is_wall, t_coefficient), t_temps
+          ),
+      )
+      t_coefficient = tf.math.multiply(t_is_wall, t_coefficient)
+      indices = tf.where(self.building.lwx_index >= 0)
+      nodes = self.building.lwx_index[self.building.lwx_index >= 0]
+      return (
+          tf.cast(
+              tf.scalar_mul(
+                  area,
+                  tf.tensor_scatter_nd_update(
+                      tf.cast(zeros, tf.float64),
+                      indices,
+                      tf.gather(t_coefficient, nodes),
+                  ),
+              ),
+              tf.float32,
+          ),
+          tf.cast(
+              tf.scalar_mul(
+                  area,
+                  tf.tensor_scatter_nd_update(
+                      tf.cast(zeros, tf.float64),
+                      indices,
+                      tf.gather(t_driving, nodes),
+                  ),
+              ),
+              tf.float32,
+          ),
+      )
+
+    t_flat = tf.cast(tf.reshape(t_temp_grid, [-1]), tf.float64)
+    t_g_surf = self._t_lwx_g_surf
+    t_beta = self._t_lwx_wall_beta
+    t_air_flat = self._t_lwx_air_flat
+    t_air_weights = self._t_lwx_air_weights
+    t_node_flat = self._t_lwx_node_flat
+
+    t_wall = tf.gather(t_flat, t_node_flat)
+    t_air_contrib = tf.reduce_sum(
+        t_air_weights * tf.gather(t_flat, t_air_flat), axis=1
     )
-    t_coefficient = tf.math.multiply(t_is_wall, t_coefficient)
+    t_bare = (
+        t_is_wall * (t_beta * t_wall + t_air_contrib)
+        + (1.0 - t_is_wall) * t_temps
+    )
+    t_has_surf = tf.cast((t_is_wall > 0.5) & (t_g_surf > 0.0), dtype=tf.float64)
+    t_not_surf = 1.0 - t_has_surf
 
-    indices = tf.where(self.building.lwx_index >= 0)
-    nodes = self.building.lwx_index[self.building.lwx_index >= 0]
-    # Both terms are fluxes per unit area, so they only enter the balance once
-    # multiplied by the area they cross. An edge CV exposes one full face and a
-    # corner CV two half faces, so either way the exposed area is delta_x * z.
-    # The iterative simulator already does this; without it the two solvers
-    # disagree by that factor.
-    area = tf.constant(self.building.cv_size_cm / 100.0, dtype=tf.float32) * t_z
+    t_s = t_bare
+    for _ in range(2):
+      t_coeff, t_drv = self._eval_lwx_enclosures_tf(t_s)
+      t_s = (
+          t_has_surf
+          * (t_g_surf * t_bare + t_drv)
+          / (t_g_surf + t_coeff + t_not_surf)
+          + t_not_surf * t_s
+      )
+    t_coeff, t_drv = self._eval_lwx_enclosures_tf(t_s)
+
+    t_scale = (
+        t_has_surf * t_g_surf / (t_g_surf + t_coeff + t_not_surf) + t_not_surf
+    )
+    t_ceff = t_coeff * t_scale
+    t_qlwx = t_drv - t_coeff * t_s
+
+    zeros_flat = tf.zeros_like(t_flat)
+    node_idx = t_node_flat[:, tf.newaxis]
+    t_coeff_flat = tf.tensor_scatter_nd_add(
+        zeros_flat,
+        node_idx,
+        t_is_wall * (t_beta * t_ceff) * area,
+    )
+    t_driving_flat = tf.tensor_scatter_nd_add(
+        zeros_flat,
+        node_idx,
+        t_is_wall * (t_beta * (t_qlwx + t_ceff * t_wall)) * area
+        + (1.0 - t_is_wall) * (t_drv - t_coeff * t_temps) * area,
+    )
+    for slot in range(4):
+      t_alpha = t_is_wall * t_air_weights[:, slot]
+      t_acell = t_air_flat[:, slot]
+      a_idx = t_acell[:, tf.newaxis]
+      t_coeff_flat = tf.tensor_scatter_nd_add(
+          t_coeff_flat, a_idx, (t_alpha * t_ceff) * area
+      )
+      t_driving_flat = tf.tensor_scatter_nd_add(
+          t_driving_flat,
+          a_idx,
+          (t_alpha * (t_qlwx + t_ceff * tf.gather(t_flat, t_acell))) * area,
+      )
+
+    grid_shape = tf.shape(zeros)
     return (
-        tf.scalar_mul(
-            area,
-            tf.tensor_scatter_nd_update(
-                zeros, indices, tf.gather(t_coefficient, nodes)
-            ),
-        ),
-        tf.scalar_mul(
-            area,
-            tf.tensor_scatter_nd_update(
-                zeros, indices, tf.gather(t_driving, nodes)
-            ),
-        ),
+        tf.cast(tf.reshape(t_coeff_flat, grid_shape), tf.float32),
+        tf.cast(tf.reshape(t_driving_flat, grid_shape), tf.float32),
     )
 
   def _get_denominator(
@@ -1929,11 +1979,15 @@ class TFSimulator(simulator.SimulatorFlexibleGeometries):
     # lands on the denominator and the rest stays a source. Both are evaluated
     # at the current field, so the exchange itself is still lagged.
     t_lwx_coefficient, t_lwx_driving = self._get_longwave_grid_terms(
-        t_temp_interior_wall, t_z
+        t_temp_interior_wall, t_z, t_temp_grid=t_temp
     )
     exterior_forcing = self._tf_exterior_forcing(self._exterior_forcing)
     if exterior_forcing is not None:
-      coefficient, driving = exterior_forcing.linearized_air_terms(t_temp)
+      coefficient, driving = exterior_forcing.surface_air_terms(
+          t_temp,
+          tf.cast(ambient_temperature, tf.float32),
+          tf.cast(convection_coefficient, tf.float32),
+      )
       t_lwx_coefficient += coefficient
       t_input_q += driving
 

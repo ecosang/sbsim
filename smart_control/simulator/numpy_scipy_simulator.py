@@ -44,16 +44,11 @@ class NumpyScipySimulator(
         count=cv_count,
     ).reshape(rows_count, cols_count)
 
-    radiation_coefficient = None
-    radiation_driving = None
-    radiation_is_wall = None
+    lwx_coeff_grid = None
+    lwx_driving_grid = None
     if getattr(building, 'include_radiative_heat_transfer', False):
-      (
-          radiation_coefficient,
-          radiation_driving,
-          radiation_is_wall,
-      ) = building.get_longwave_interior_radiative_exchange_terms(
-          temperature_estimates
+      lwx_coeff_grid, lwx_driving_grid = (
+          building.get_longwave_interior_grid_terms(temperature_estimates)
       )
 
     matrix_rows = []
@@ -61,9 +56,10 @@ class NumpyScipySimulator(
     matrix_values = []
     rhs = np.zeros(cv_count, dtype=np.float64)
     floor_height = building.floor_height_cm / 100.0
-    radiation_area = building.cv_size_cm / 100.0 * floor_height
     exterior_terms = (
-        self._exterior_forcing.linearized_air_terms(temperature_estimates)
+        self._exterior_forcing.surface_air_terms(
+            temperature_estimates, ambient_temperature, convection_coefficient
+        )
         if self._exterior_forcing is not None
         else None
     )
@@ -129,19 +125,9 @@ class NumpyScipySimulator(
               mass_conductance * building.interior_mass_temp[row, column]
           )
 
-        if radiation_coefficient is not None:
-          radiation_index = building.lwx_index[row, column]
-          if radiation_index >= 0:
-            coefficient = radiation_coefficient[radiation_index]
-            driving = radiation_driving[radiation_index]
-            if radiation_is_wall[radiation_index]:
-              diagonal += coefficient * radiation_area
-              rhs_value += driving * radiation_area
-            else:
-              mass_temperature = building.interior_mass_temp[row, column]
-              rhs_value += (
-                  driving - coefficient * mass_temperature
-              ) * radiation_area
+        if lwx_coeff_grid is not None:
+          diagonal += lwx_coeff_grid[row, column]
+          rhs_value += lwx_driving_grid[row, column]
 
         matrix_rows.append(index)
         matrix_columns.append(index)

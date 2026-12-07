@@ -362,12 +362,18 @@ class OptimizedLUSimulator(FastLUSimulator):
       self._lu = None
     if 'surface' not in self._static:
       active = self._static['solved']
+      wall_cond = forcing.wall_conductance.ravel()[active]
+      exposed_area = forcing.exposed_area.ravel()[active]
       emission = forcing.emission.ravel()[active]
-      surface = np.flatnonzero(emission)
+      surface = np.flatnonzero(wall_cond > 0.0)
       outside = np.ones(building.temp.size, dtype=bool)
       outside[active] = False
       self._static.update(
-          surface=surface, emission=emission[surface], outside=outside
+          surface=surface,
+          emission=emission[surface],
+          wall_cond=wall_cond[surface],
+          exposed_area=exposed_area[surface],
+          outside=outside,
       )
 
     s = self._static
@@ -385,12 +391,42 @@ class OptimizedLUSimulator(FastLUSimulator):
         np.abs(previous[s['outside']] - ambient_temperature), initial=0.0
     )
     radiant = forcing.radiant_temperature
+    gw = s['wall_cond']
+    gc = convection_coefficient * s['exposed_area']
+    em = s['emission']
+    gw_gc = gw + gc
+    g_amb = gw * gc / gw_gc
     for step in range(self._iteration_limit):
       surface_temp = estimate[surface]
-      radial = s['emission'] * (radiant + surface_temp) * (
-          radiant**2 + surface_temp**2
+      h0 = em * (radiant + surface_temp) * (
+          radiant * radiant + surface_temp * surface_temp
       )
-      rhs[surface] = surface_base + (surface_solar + radial * radiant)
+      t_s = (
+          gw * surface_temp
+          + gc * ambient_temperature
+          + h0 * radiant
+          + surface_solar
+      ) / (gw_gc + h0)
+      rhs_s = (
+          gw * surface_temp
+          + gc * ambient_temperature
+          + em * (radiant * radiant) * (radiant * radiant)
+          + surface_solar
+      )
+      for _ in range(2):
+        t_s2 = t_s * t_s
+        f_val = gw_gc * t_s + em * t_s2 * t_s2 - rhs_s
+        df_val = gw_gc + 4.0 * em * t_s2 * t_s
+        t_s = t_s - f_val / df_val
+      gr = em * (radiant + t_s) * (radiant * radiant + t_s * t_s)
+      gw_gc_gr = gw_gc + gr
+      phi = gw / gw_gc_gr
+      radial = (gw * gw * gr) / (gw_gc * gw_gc_gr)
+      delta_b = (
+          phi * (gc * ambient_temperature + gr * radiant + surface_solar)
+          - g_amb * ambient_temperature
+      )
+      rhs[surface] = surface_base + delta_b
       matrix = s['timestep_matrix'].with_surface_radiation(surface, radial)
       if self._lu is None or self._stale:
         self._lu = sparse_linalg.splu(matrix.tocsc(), permc_spec='MMD_AT_PLUS_A')

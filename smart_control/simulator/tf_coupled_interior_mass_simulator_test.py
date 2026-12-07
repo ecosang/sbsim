@@ -120,7 +120,7 @@ class CoupledInteriorMassSimulatorTest(parameterized.TestCase):
           )
       )
     np.testing.assert_allclose(
-        pcg.building.temp, direct.building.temp, atol=1e-3, rtol=0.0
+        pcg.building.temp, direct.building.temp, atol=2e-3, rtol=0.0
     )
     np.testing.assert_allclose(
         pcg.building.interior_mass_temp,

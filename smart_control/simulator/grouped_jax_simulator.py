@@ -46,6 +46,7 @@ def _make_device_step(
     radiation_diagonal=None,
     room_factors=None,
     system_storage=None,
+    radiation_local=None,
 ):
   """Compile a single linear step or an on-device nonlinear iteration."""
 
@@ -75,14 +76,30 @@ def _make_device_step(
   if room_factors is not None and method == 'cg':
     room_vector = sparse_matvec(room_factors)
     room_transpose_vector = sparse_matvec(room_factors.T)
-    radiative_diag = jax.device_put(radiation_diagonal, device)
-    storage = jax.device_put(system_storage, device)
+    if radiation_local is not None:
+      radiative_local = sparse_matvec(radiation_local)
+      local_rad_mat = radiation_local
+    else:
+      radiative_diag = jax.device_put(radiation_diagonal, device)
+
+      def radiative_local(x):
+        return radiative_diag * x
+
+      local_rad_mat = sparse.diags(radiation_diagonal)
+    # Fold local radiation and storage into conduction so CG runs one fast
+    # padded-gather matvec per iteration instead of a separate sparse CSR call.
+    local_system = (
+        conduction + sparse.diags(system_storage) + _SLOPE * local_rad_mat
+    ).tocsr()
+    local_system_vector = sparse_matvec(local_system)
 
     def radiation_vector(x):
-      return radiative_diag * x - room_transpose_vector(room_vector(x))
+      return radiative_local(x) - room_transpose_vector(room_vector(x))
 
     def matrix_vector(x):
-      return conductance_vector(x) + storage * x + _SLOPE * radiation_vector(x)
+      return local_system_vector(x) - _SLOPE * room_transpose_vector(
+          room_vector(x)
+      )
 
   else:
     system = device_csr(matrix)
@@ -343,6 +360,7 @@ class GroupedJaxSimulator(cached_lu_simulator.CachedLUSimulator):
           radiation_diagonal=getattr(system, 'radiation_diagonal', None),
           room_factors=getattr(system, 'room_factors', None),
           system_storage=system.storage,
+          radiation_local=getattr(system, 'radiation_local', None),
       )
     self._factor = factor if step is None else None
     self._device_step = step

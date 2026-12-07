@@ -171,14 +171,8 @@ For matrix derivations and examples, see
 [`benchmarks/grouped_jax_study/HEAT_BALANCE_EQUATIONS.md`](HEAT_BALANCE_EQUATIONS.md).
 For group maps of the original floor plan and earlier SAC results, see
 [`benchmarks/grouped_jax_study/LUMPED_MODEL.md`](LUMPED_MODEL.md). For the
-measured spatial/temporal error tail, reduced-state mechanics, matched
-linear/nonlinear sparse-LU supplement, and the distinction between fixed-HVAC
-physics and independent closed-loop rollouts, see the detailed
-[full-versus-grouped analysis](GROUPED_FULL_ANALYSIS.md) and its
-[CSV/JSON/PNG artifacts](results/grouped_full_analysis/analysis_summary.json).
-In the saved 100-zone case, restoring grouped nonlinear radiation leaves the
-0.102 K-scale discrepancy nearly unchanged; separate air, envelope, and mass
-contributions remain unassigned.
+latest full-versus-grouped comparison under identical diffuser heat inputs, see
+[`results/physics_matched_2cv/REPORT.md`](results/physics_matched_2cv/REPORT.md).
 
 ## Running on a Small Synthetic Floor Plan
 
@@ -299,14 +293,13 @@ zone sizes, solvers, platforms, and episode length used.
 
 ## Reading the Result Files
 
-The combined timing, physics, and SAC report for the current CPU measurements is
-[`results/cpu/REPORT.md`](results/cpu/REPORT.md), with three figures embedded in
-the document. Raw data from the individual runs are in
-[`results/timing_cpu/`](results/timing_cpu/),
-[`results/physics_cpu/`](results/physics_cpu/), and
-[`results/sac_cpu/`](results/sac_cpu/). Rebuild the combined report from these
-three directories with
-`python -m benchmarks.grouped_jax_study.report --output <new-directory> <three-directories>`.
+The report for the latest saved physics measurement (100 zones, CPU) is
+[`results/physics_matched_2cv/REPORT.md`](results/physics_matched_2cv/REPORT.md),
+with its raw data and figure in the same directory. Zone-count sweeps of Grouped
+JAX against EnergyPlus are in `results/sweep_*/`, summarized in
+[`results/sweep_cpu_vs_gpu/`](results/sweep_cpu_vs_gpu/). A combined report can
+be rebuilt from run directories with
+`python -m benchmarks.grouped_jax_study.report --output <new-directory> <run-directories>`.
 
 The following paths are relative to the directory passed as `--output`. Only
 results for the sections run are generated.
@@ -364,8 +357,69 @@ JAX_GPU_PYTHON="${JAX_GPU_PYTHON:-$PWD/.venv/jax_cuda/bin/python}"
 After each section completes, `summary.json` and both `REPORT.md` and
 `REPORT_ko.md` are updated. To measure sparse direct solves on GPU, specify
 `--physics-grouped-method spsolve` in an environment with CUDA `spsolve`
-support. The currently saved
-[`results/gpu/summary.json`](results/gpu/summary.json) and
-[`results/gpu/REPORT.md`](results/gpu/REPORT.md) contain timing and physics
-results using JAX 0.4.34 on an NVIDIA GeForce RTX 3080. No completed GPU SAC
-results have been added to this directory yet.
+support.
+
+## Grid-size sweep
+
+`run_sweeps_grid_cpu.sh` (wrapping `run_sweeps_grid.sh`) compares grouped JAX at
+several grid cell sizes against EnergyPlus over a range of zone counts on 7-day
+episodes, and measures how the grid changes the Full JAX versus Grouped JAX
+temperature difference. The `--cv-size-m` option of `run.py` sets the cell size.
+The wall layers that are grouped separately follow the grid
+(`--wall-depth-cells`, default: exterior wall thickness / cell size), so the 1.0
+m exterior wall stays fully grouped at 0.25 m and 0.125 m.
+
+```bash
+benchmarks/grouped_jax_study/run_sweeps_grid_cpu.sh [output-dir]
+python benchmarks/grouped_jax_study/plot_grid_sweep.py <output-dir>
+```
+
+Defaults: grids `0.5 0.25 0.125` m, zones `1 10 50 100` for timing and SAC, 3
+passes, and Full versus Grouped at `4 16` zones (`PHYSICS_ZONES`). EnergyPlus
+has no grid, so it runs once per zone count at `BASE_GRID` and is the reference
+in every plot. Set `SAC=0` to skip SAC, and see the header of
+`run_sweeps_grid.sh` for the other variables. The plots are `grid_timing`,
+`grid_sac`, and `grid_sensitivity` (PNG and PDF) in `<output-dir>/plots/`.
+
+### Surface-Node ($T_s$) Elimination and Grid Independence
+
+Evaluating longwave radiation directly at wall cell centers $T_w$ skips the
+half-cell wall resistance between the cell center and the physical surface
+($\ell_w / 2 = 0.25\ \text{m}$ on a $0.50\ \text{m}$ grid, i.e., one-third of a
+2-cell $0.75\ \text{m}$ wall), causing coarse grids to lose heat too fast. All
+SBSim solvers—including `GroupedJaxSimulator` and `grouped_heat_balance`—now
+eliminate the massless wall surface node $T_s$ algebraically on both exterior
+and interior wall faces without adding any thermal state variables:
+
+- **Exterior faces**: Absorbed wall solar, exterior longwave emission, and
+    outdoor convection are attenuated by $\phi = G_w / (G_w + G_c + sE)$, while
+    transmitted window solar into indoor air/mass remains unattenuated.
+- **Interior faces**: Applying the Schur complement (Woodbury identity) to the
+    area-ratio enclosure yields a symmetric, energy-conserving operator
+    $R_{\mathrm{int}} = L_{\mathrm{int}} - F_{\mathrm{eff}}^{\mathsf{T}} F_{\mathrm{eff}}$
+    with zero fill-in beyond existing wall–air conduction edges, exact
+    Galerkin grouping
+    ($P^{\mathsf{T}} R_{\mathrm{full}} P = R_{\mathrm{grouped}}$), and one folded
+    padded-gather matvec inside JAX CG (`local_system`).
+- **Key grid-sensitivity findings**:
+    1. On a controlled constant-thickness ($0.75\ \text{m}$) insulating wall
+        ($k = 0.05\ \text{W/(m}\cdot\text{K)}$,
+        $\rho c = 700\ \text{J/(m}^3\cdot\text{K)}$), surface-node elimination
+        collapses the 24-hour cooldown difference between a coarse 0.50 m
+        Grouped-JAX model (2 wall cells) and a fine 0.10 m Full-JAX model (8 wall
+        cells) to **0.02–0.06 K RMSE**.
+    2. On heavy masonry/concrete walls
+        ($\rho c \sim 10^6\ \text{J/(m}^3\cdot\text{K)}$), surface-node
+        elimination removes the radiation-bypass error, leaving only standard
+        2-cell finite-volume transient diffusion lag of the wall's internal
+        thermal mass (~0.11 K RMSE at 2 cells, shrinking to 0.02 K at 4 cells and
+        0.01 K at 5 cells).
+    3. When comparing grids in `run.py`, note that
+        `exterior_wall_thickness_m = 1.0` produces an effective FVM wall depth of
+        $1.0 - 0.5\,\Delta x$ ($0.75\ \text{m}$ at $0.50\ \text{m}$,
+        $0.875\ \text{m}$ at $0.25\ \text{m}$, $0.9375\ \text{m}$ at
+        $0.125\ \text{m}$), so cross-grid differences in `run.py` also include
+        physical wall-thickness drift.
+
+Full derivations are documented in Section 3 of
+[`HEAT_BALANCE_EQUATIONS.md`](HEAT_BALANCE_EQUATIONS.md).

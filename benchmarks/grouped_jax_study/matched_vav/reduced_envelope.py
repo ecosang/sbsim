@@ -47,12 +47,12 @@ class _SurfaceSystem:
     surface = rhs[s] - self.interior_to_surface @ interior
     return surface, interior
 
-  def solve(self, surface_rhs, interior_rhs, coefficient, radiant_temperature):
+  def solve(self, surface_rhs, interior_rhs, coefficient, surface_driving):
     matrix = self.surface_matrix.copy()
     matrix[self.diagonal] += coefficient
     factor = linalg.cho_factor(matrix, check_finite=False)
     surface = linalg.cho_solve(
-        factor, surface_rhs + coefficient * radiant_temperature,
+        factor, surface_rhs + surface_driving,
         check_finite=False,
     )
     temperature = np.empty(len(self.surface) + len(self.interior))
@@ -74,6 +74,22 @@ def _project_radiation(geometry, active, groups, count):
   emission = np.bincount(
       groups, weights=geometry.emission.ravel()[active], minlength=count
   )
+  exposed_area = (
+      np.bincount(
+          groups, weights=geometry.exposed_area.ravel()[active], minlength=count
+      )
+      if geometry.exposed_area is not None
+      else None
+  )
+  wall_conductance = (
+      np.bincount(
+          groups,
+          weights=geometry.wall_conductance.ravel()[active],
+          minlength=count,
+      )
+      if geometry.wall_conductance is not None
+      else None
+  )
   # Solar absorptivity and transmission are already present in each
   # direction's projected coefficients.
   return building_radiation_utils.ExteriorRadiationGeometry(
@@ -84,6 +100,8 @@ def _project_radiation(geometry, active, groups, count):
       transmittance=0.0,
       window_targets=(),
       mass_mask=np.zeros(count, dtype=bool),
+      exposed_area=exposed_area,
+      wall_conductance=wall_conductance,
   )
 
 
@@ -135,7 +153,6 @@ class CondensedEnvelopeSimulator(ReducedEnvelopeSimulator):
     return geometry.forcing(weather)
 
   def _iterate_temperature_timestep(self, ambient_temperature, convection_coefficient):
-    del convection_coefficient
     s = self._static
     system, active, groups = s['system'], s['solved'], s['groups']
     previous = self.building.temp.ravel()
@@ -145,7 +162,10 @@ class CondensedEnvelopeSimulator(ReducedEnvelopeSimulator):
     ) + s['group_ambient'] * ambient_temperature
     forcing = self._exterior_forcing
     if forcing is not None:
-      rhs += forcing.shortwave_air_gain
+      # Transmitted solar enters non-surface (interior air) groups directly.
+      non_surface = np.ones(rhs.size, dtype=bool)
+      non_surface[system.surface] = False
+      rhs[non_surface] += forcing.shortwave_air_gain[non_surface]
     surface_rhs, interior_rhs = system.eliminate(rhs)
     if len(system.surface):
       estimate = np.bincount(groups, weights=previous[active]) / s['group_sizes']
@@ -153,10 +173,12 @@ class CondensedEnvelopeSimulator(ReducedEnvelopeSimulator):
           np.abs(previous[s['outside']] - ambient_temperature), initial=0.0
       )
       for step in range(self._iteration_limit):
-        coefficient, _ = forcing.linearized_air_terms(estimate)
+        coefficient, driving = forcing.surface_air_terms(
+            estimate, ambient_temperature, convection_coefficient
+        )
         temperature = system.solve(
             surface_rhs, interior_rhs, coefficient[system.surface],
-            forcing.radiant_temperature,
+            driving[system.surface],
         )
         if step == 0:
           delta = max(
@@ -168,7 +190,8 @@ class CondensedEnvelopeSimulator(ReducedEnvelopeSimulator):
         estimate = temperature
         if delta <= self._convergence_threshold:
           break
-      drive = rhs + coefficient * forcing.radiant_temperature
+      drive = rhs.copy()
+      drive[system.surface] += driving[system.surface]
     else:
       step, temperature, coefficient = 0, interior_rhs, 0.0
       delta = np.max(np.abs(temperature[groups] - previous[active]))

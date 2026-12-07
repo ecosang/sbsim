@@ -173,23 +173,15 @@ class CachedLUSimulator(
 
     radiation_diagonal = np.zeros(n)
     if 'lwx_cv' in s:
-      coefficient, driving, is_wall = (
-          building.get_longwave_interior_radiative_exchange_terms(
-              temperature_estimates
-          )
+      lwx_coeff, lwx_driving = building.get_longwave_interior_grid_terms(
+          temperature_estimates
       )
-      pos, sidx, cv = s['lwx_pos'], s['lwx_sol'], s['lwx_cv']
-      area = s['radiation_area']
-      wall = np.asarray(is_wall, dtype=bool)[pos]
-      c, g = np.asarray(coefficient)[pos], np.asarray(driving)[pos]
-      radiation_diagonal[sidx[wall]] = c[wall] * area
-      rhs[sidx[wall]] += g[wall] * area
-      if (~wall).any():
-        rhs[sidx[~wall]] += (g[~wall] - c[~wall] * mass_flat[cv[~wall]]) * area
+      radiation_diagonal += lwx_coeff.ravel()[sol]
+      rhs += lwx_driving.ravel()[sol]
 
     if self._exterior_forcing is not None:
-      coefficient, driving = self._exterior_forcing.linearized_air_terms(
-          temperature_estimates
+      coefficient, driving = self._exterior_forcing.surface_air_terms(
+          temperature_estimates, ambient_temperature, convection_coefficient
       )
       radiation_diagonal += coefficient.ravel()[sol]
       rhs += driving.ravel()[sol]

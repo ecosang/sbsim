@@ -17,6 +17,9 @@ from smart_control.simulator import building_utils
 from smart_control.simulator import cached_lu_simulator
 from smart_control.simulator import constants
 
+_REFERENCE_K = 295.65
+_SLOPE = 4.0 * _REFERENCE_K**3
+
 
 @dataclass(frozen=True)
 class InteriorMass:
@@ -62,6 +65,7 @@ class HeatBalance:
   mass_cell_storage: np.ndarray
   radiation_diagonal: np.ndarray
   room_factors: sparse.csr_matrix
+  radiation_local: sparse.csr_matrix | None = None
 
 
 def _validate_block_size(block_cells):
@@ -189,8 +193,16 @@ def _room_enclosures(building, air):
   return rooms
 
 
-def _exterior_geometry(sim, floor, active, group_at, size, solar_mass_at):
-  """Project facade absorption and transmission to the solved CV groups."""
+def _exterior_geometry(
+    sim,
+    floor,
+    active,
+    group_at,
+    size,
+    solar_mass_at,
+    convection_coefficient,
+):
+  """Project surface-eliminated facade absorption, emission, transmission."""
   building = sim.building
   glass = floor == constants.FENESTRATION_VALUE_IN_FILE_INPUT
   if glass.any() and not building.include_exterior_radiative_heat_transfer:
@@ -203,22 +215,38 @@ def _exterior_geometry(sim, floor, active, group_at, size, solar_mass_at):
     wall = building_lib.DefaultExteriorWallRadiationProperties()
   glazing = getattr(building, 'fenestration_radiative_properties', wall)
   areas = np.zeros((4, *floor.shape))
+  absorbed_areas = np.zeros((4, *floor.shape))
+  eff_emission = np.zeros(floor.shape)
+  ambient_delta = np.zeros(floor.shape)
   active_mask = np.zeros(floor.shape, dtype=bool)
   active_mask.ravel()[active] = True
   height = building.floor_height_cm / 100
+  sigma = constants.STEFAN_BOLTZMANN_CONSTANT
+  epsilon = np.where(glass, glazing.epsilon, wall.epsilon)
+  alpha = np.where(glass, glazing.alpha, wall.alpha)
   for r, c in np.argwhere(active_mask & (glass | opaque)):
     neighbors = building.neighbors[r][c]
     if len(neighbors) == 4:
       continue
     u, v = sim._get_cv_dimensions((r, c))
+    k_cv = float(building.conductivity[r, c])
+    eps_cv = float(epsilon[r, c])
+    alpha_cv = float(alpha[r, c])
     for side, (dr, dc) in enumerate(
         building_radiation_utils.FOUR_CONNECTED_DIRECTIONS
     ):
       if (r + dr, c + dc) not in neighbors:
-        areas[side, r, c] = height * (u if dr else v)
+        face_area = height * (u if dr else v)
+        length = v if dr else u
+        gw = face_area / (length / (2.0 * k_cv))
+        gc = convection_coefficient * face_area
+        e_face = sigma * eps_cv * face_area
+        phi = gw / (gw + gc + _SLOPE * e_face)
+        areas[side, r, c] = face_area
+        absorbed_areas[side, r, c] = phi * alpha_cv * face_area
+        eff_emission[r, c] += phi * e_face
+        ambient_delta[r, c] += phi * gc - (gw * gc / (gw + gc))
   exposed = areas.sum(axis=0)
-  epsilon = np.where(glass, glazing.epsilon, wall.epsilon)
-  alpha = np.where(glass, glazing.alpha, wall.alpha)
   if glass.any() and glazing.tau > 0.0:
     air = active_mask & (floor == constants.INTERIOR_SPACE_VALUE_IN_FILE_INPUT)
     windows = building_radiation_utils.exterior_window_targets(
@@ -234,36 +262,40 @@ def _exterior_geometry(sim, floor, active, group_at, size, solar_mass_at):
     ).ravel()
   groups = group_at.ravel()[active]
   projected_areas = []
-  for area in areas:
-    absorption = (alpha * area).ravel()[active]
-    projected = np.bincount(groups, weights=absorption, minlength=size)
+  for raw_area, abs_area in zip(areas, absorbed_areas):
+    projected = np.bincount(
+        groups, weights=abs_area.ravel()[active], minlength=size
+    )
     for window, recipients in windows:
       np.add.at(
           projected,
           solar_targets[recipients],
-          glazing.tau * area.flat[window].sum() / recipients.size,
+          glazing.tau * raw_area.flat[window].sum() / recipients.size,
       )
     projected_areas.append(projected)
-  emission = (
-      np.bincount(
-          groups, weights=(exposed * epsilon).ravel()[active], minlength=size
-      )
-      * constants.STEFAN_BOLTZMANN_CONSTANT
+  emission = np.bincount(
+      groups, weights=eff_emission.ravel()[active], minlength=size
+  )
+  ambient_delta_group = np.bincount(
+      groups, weights=ambient_delta.ravel()[active], minlength=size
   )
   orientation = getattr(building, 'floor_plan_orientation', 0.0)
   if not 0 <= orientation <= 360:
     raise ValueError('Floor plan orientation must be between 0 and 360')
-  return building_radiation_utils.ExteriorRadiationGeometry(
-      face_areas=np.stack(projected_areas),
-      azimuths=tuple(
-          (direction + orientation) % 360
-          for direction in building_radiation_utils.EXTERIOR_FACE_AZIMUTHS
+  return (
+      building_radiation_utils.ExteriorRadiationGeometry(
+          face_areas=np.stack(projected_areas),
+          azimuths=tuple(
+              (direction + orientation) % 360
+              for direction in building_radiation_utils.EXTERIOR_FACE_AZIMUTHS
+          ),
+          absorptivity=np.ones(size),
+          emission=emission,
+          transmittance=0.0,
+          window_targets=(),
+          mass_mask=np.zeros(size, dtype=bool),
       ),
-      absorptivity=np.ones(size),
-      emission=emission,
-      transmittance=0.0,
-      window_targets=(),
-      mass_mask=np.zeros(size, dtype=bool),
+      ambient_delta_group,
   )
 
 
@@ -328,9 +360,16 @@ def _wall_emissivity(building, floor, solid):
 
 
 def _interior_radiation(
-    building, floor, rooms, group_at, mass_at, mass_area_at, size
+    sim, building, floor, rooms, group_at, mass_at, mass_area_at, size
 ):
-  """Build one gray-area rank-one irradiance factor per room enclosure."""
+  """Build surface-eliminated local radiation + rank-one room factors.
+
+  Eliminating the massless interior wall surface temperature T_s on each
+  wall-air face via Woodbury yields:
+    R_int = L_int - F_eff^T F_eff
+  where L_int only couples each wall node to its adjacent air node (zero extra
+  fill-in) and F_eff remains strictly rank-one per room enclosure.
+  """
   solid = np.isin(
       floor,
       (
@@ -338,46 +377,82 @@ def _interior_radiation(
           constants.FENESTRATION_VALUE_IN_FILE_INPUT,
       ),
   )
-  weight_at = (
-      _wall_emissivity(building, floor, solid)
-      * building.cv_size_cm
-      / 100
-      * building.floor_height_cm
-      / 100
-  )
+  emissivity = _wall_emissivity(building, floor, solid)
+  height = building.floor_height_cm / 100.0
   sigma = constants.STEFAN_BOLTZMANN_CONSTANT
-  diagonal = np.zeros(size)
-  row_indices, columns, values = [], [], []
+  local_rows, local_cols, local_vals = [], [], []
+  factor_rows, factor_cols, factor_vals = [], [], []
   for room_index, cells in enumerate(rooms):
+    room_weights: dict[int, float] = defaultdict(float)
+    total_weight = 0.0
+    for r, c in cells:
+      a_grp = int(group_at[r, c])
+      if a_grp < 0:
+        continue
+      u_a, v_a = sim._get_cv_dimensions((int(r), int(c)))
+      k_a = float(building.conductivity[r, c])
+      for nr, nc in building.neighbors[r][c]:
+        if not solid[nr, nc] or group_at[nr, nc] < 0:
+          continue
+        w_grp = int(group_at[nr, nc])
+        u_w, v_w = sim._get_cv_dimensions((int(nr), int(nc)))
+        horizontal = nc != c
+        l_w = u_w if horizontal else v_w
+        l_a = u_a if horizontal else v_a
+        face_area = (min(v_w, v_a) if horizontal else min(u_w, u_a)) * height
+        k_w = float(building.conductivity[nr, nc])
+        g_w = 2.0 * k_w * face_area / l_w
+        g_a = 2.0 * k_a * face_area / l_a
+        g_surf = g_w + g_a
+        beta = g_w / g_surf
+        alpha = g_a / g_surf
+        w_hat = sigma * float(emissivity[nr, nc]) * face_area
+        if w_hat <= 0.0:
+          continue
+        w_tilde = w_hat * g_surf / (g_surf + _SLOPE * w_hat)
+        local_rows.extend((w_grp, a_grp, w_grp, a_grp))
+        local_cols.extend((w_grp, a_grp, a_grp, w_grp))
+        local_vals.extend((
+            w_tilde * beta * beta,
+            w_tilde * alpha * alpha,
+            w_tilde * beta * alpha,
+            w_tilde * beta * alpha,
+        ))
+        room_weights[w_grp] += w_tilde * beta
+        room_weights[a_grp] += w_tilde * alpha
+        total_weight += w_tilde
+
     room = tuple(cells.T)
-    faces = np.array(
-        [
-            (nr, nc)
-            for r, c in cells
-            for nr, nc in building.neighbors[r][c]
-            if solid[nr, nc] and group_at[nr, nc] >= 0
-        ],
-        dtype=int,
-    ).reshape(-1, 2)
-    face_coords = tuple(faces.T)
     room_mass = mass_at[room] >= 0
-    nodes = np.concatenate((group_at[face_coords], mass_at[room][room_mass]))
-    weights = np.concatenate(
-        (weight_at[face_coords], mass_area_at[room][room_mass])
-    )
-    keep = weights > 0
-    if not keep.any():
+    if np.any(room_mass):
+      m_nodes = mass_at[room][room_mass]
+      m_weights = sigma * mass_area_at[room][room_mass]
+      for m_node, w_m in zip(m_nodes, m_weights):
+        if w_m <= 0.0:
+          continue
+        m_int = int(m_node)
+        local_rows.append(m_int)
+        local_cols.append(m_int)
+        local_vals.append(float(w_m))
+        room_weights[m_int] += float(w_m)
+        total_weight += float(w_m)
+
+    if total_weight <= 0.0:
       continue
-    nodes, inverse = np.unique(nodes[keep], return_inverse=True)
-    weights = np.bincount(inverse, weights=weights[keep])
-    diagonal[nodes] += sigma * weights
-    row_indices.extend([room_index] * len(nodes))
-    columns.extend(nodes)
-    values.extend(np.sqrt(sigma / weights.sum()) * weights)
-  factors = sparse.csr_matrix(
-      (values, (row_indices, columns)), shape=(len(rooms), size)
+    inv_sqrt = 1.0 / np.sqrt(total_weight)
+    for node, weight in sorted(room_weights.items()):
+      factor_rows.append(room_index)
+      factor_cols.append(node)
+      factor_vals.append(weight * inv_sqrt)
+
+  local_rad = sparse.csr_matrix(
+      (local_vals, (local_rows, local_cols)), shape=(size, size)
   )
-  return diagonal, factors
+  local_rad.sum_duplicates()
+  factors = sparse.csr_matrix(
+      (factor_vals, (factor_rows, factor_cols)), shape=(len(rooms), size)
+  )
+  return local_rad, factors
 
 
 def assemble(
@@ -484,24 +559,33 @@ def assemble(
 
   size = storage.size
   if include_interior_radiative_heat_transfer:
-    radiative_diag, room_factors = _interior_radiation(
-        building, floor, rooms, group_at, mass_at, mass_area_at, size
+    radiation_local, room_factors = _interior_radiation(
+        sim, building, floor, rooms, group_at, mass_at, mass_area_at, size
     )
   else:
-    radiative_diag = np.zeros(size)
+    radiation_local = sparse.csr_matrix((size, size))
     room_factors = sparse.csr_matrix((0, size))
   geometry = None
   if include_exterior_radiative_heat_transfer:
     solar_mass_at = (
         mass_at if include_interior_mass and solar_to_interior_mass else None
     )
-    geometry = _exterior_geometry(
-        sim, floor, active, group_at, size, solar_mass_at
+    geometry, ambient_delta = _exterior_geometry(
+        sim,
+        floor,
+        active,
+        group_at,
+        size,
+        solar_mass_at,
+        convection_coefficient,
     )
-    radiative_diag += geometry.emission
-  radiation = (
-      sparse.diags(radiative_diag) - room_factors.T @ room_factors
-  ).tocsr()
+    core = (core + sparse.diags(ambient_delta)).tocsr()
+    ambient = ambient + ambient_delta
+    radiation_local = (
+        radiation_local + sparse.diags(geometry.emission)
+    ).tocsr()
+  radiation_local.eliminate_zeros()
+  radiation = (radiation_local - room_factors.T @ room_factors).tocsr()
   radiation.eliminate_zeros()
   return HeatBalance(
       active,
@@ -515,6 +599,7 @@ def assemble(
       mass_nodes,
       cv_storage,
       mass_cell_storage,
-      radiative_diag,
+      radiation_local.diagonal().copy(),
       room_factors,
+      radiation_local,
   )

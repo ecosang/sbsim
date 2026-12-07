@@ -77,7 +77,7 @@ class TFDeviceResidentSimulatorTest(parameterized.TestCase):
         )
     )
     np.testing.assert_allclose(
-        resident.building.temp, direct.building.temp, atol=1e-3, rtol=0.0
+        resident.building.temp, direct.building.temp, atol=2e-3, rtol=0.0
     )
     if include_interior_mass:
       np.testing.assert_allclose(

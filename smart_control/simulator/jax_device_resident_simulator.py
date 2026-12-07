@@ -164,8 +164,19 @@ class JaxDeviceResidentSimulator(jax_simulator.JaxSimulator):
         groups.setdefault(len(indices), []).append(
             (np.asarray(indices), exchange)
         )
+      g_surf, wall_beta, air_weights = building.get_interior_surface_coupling()
       resident['node_cell'] = jnp.asarray(node_cell, dtype=jnp.int32)
       resident['node_is_wall'] = jnp.asarray(node_is_wall)
+      resident['lwx_g_surf'] = jnp.asarray(g_surf, dtype=dtype)
+      resident['lwx_wall_beta'] = jnp.asarray(wall_beta, dtype=dtype)
+      resident['lwx_air_cells'] = jnp.asarray(
+          building.lwx_surface_air_flat_indices, dtype=jnp.int32
+      )
+      resident['lwx_air_weights'] = jnp.asarray(air_weights, dtype=dtype)
+      resident['lwx_area'] = jnp.asarray(
+          (building.cv_size_cm / 100.0) * (building.floor_height_cm / 100.0),
+          dtype=dtype,
+      )
       resident['enclosure_groups'] = tuple(
           (
               jnp.asarray(
@@ -180,24 +191,10 @@ class JaxDeviceResidentSimulator(jax_simulator.JaxSimulator):
       )
     return resident
 
-  def _radiation_terms(
-      self,
-      resident: dict,
-      temperature: jax.Array,
-      mass_temperature: jax.Array,
-  ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Evaluates calculate_radiative_exchange_terms for every enclosure."""
-    if not self.include_radiative_heat_transfer:
-      zeros = jnp.zeros(1, dtype=temperature.dtype)
-      return zeros, zeros, jnp.zeros(1, dtype=bool)
-
-    node_cell = resident['node_cell']
-    node_is_wall = resident['node_is_wall']
-    # A wall node radiates at the air temperature on it, a mass node at its
-    # own mass temperature.
-    node_temperature = jnp.where(
-        node_is_wall, temperature[node_cell], mass_temperature[node_cell]
-    )
+  def _eval_enclosures(
+      self, resident: dict, node_temperature: jax.Array
+  ) -> tuple[jax.Array, jax.Array]:
+    """Evaluates secant exchange terms per enclosure at `node_temperature`."""
     coefficient = jnp.zeros_like(node_temperature)
     driving = jnp.zeros_like(node_temperature)
     sigma = constants.STEFAN_BOLTZMANN_CONSTANT
@@ -229,7 +226,63 @@ class JaxDeviceResidentSimulator(jax_simulator.JaxSimulator):
       flat_indices = indices.ravel()
       coefficient = coefficient.at[flat_indices].set(group_coefficient.ravel())
       driving = driving.at[flat_indices].set(group_driving.ravel())
-    return coefficient, driving, node_is_wall
+    return coefficient, driving
+
+  def _radiation_grid_terms(
+      self,
+      resident: dict,
+      temperature: jax.Array,
+      mass_temperature: jax.Array,
+  ) -> tuple[jax.Array, jax.Array]:
+    """Evaluates surface-node-eliminated interior longwave grid terms."""
+    zeros = jnp.zeros_like(temperature)
+    if not self.include_radiative_heat_transfer:
+      return zeros, zeros
+
+    node_cell = resident['node_cell']
+    node_is_wall = resident['node_is_wall']
+    g_surf = resident['lwx_g_surf']
+    beta = resident['lwx_wall_beta']
+    air_cells = resident['lwx_air_cells']
+    air_weights = resident['lwx_air_weights']
+    area = resident['lwx_area']
+
+    wall_t = temperature[node_cell]
+    air_contrib = jnp.sum(air_weights * temperature[air_cells], axis=1)
+    t_bare = jnp.where(
+        node_is_wall, beta * wall_t + air_contrib, mass_temperature[node_cell]
+    )
+    has_surf = node_is_wall & (g_surf > 0.0)
+
+    t_s = t_bare
+    for _ in range(2):
+      coeff, driving = self._eval_enclosures(resident, t_s)
+      safe_denom = jnp.where(has_surf, g_surf + coeff, 1.0)
+      t_s = jnp.where(has_surf, (g_surf * t_bare + driving) / safe_denom, t_s)
+    coeff, driving = self._eval_enclosures(resident, t_s)
+
+    scale = jnp.where(
+        has_surf, g_surf / jnp.where(has_surf, g_surf + coeff, 1.0), 1.0
+    )
+    c_eff = coeff * scale
+    q_lwx = driving - coeff * t_s
+
+    wall_mask = node_is_wall.astype(temperature.dtype)
+    mass_mask = 1.0 - wall_mask
+
+    coeff_grid = zeros.at[node_cell].add(wall_mask * (beta * c_eff) * area)
+    driving_grid = zeros.at[node_cell].add(
+        wall_mask * (beta * (q_lwx + c_eff * wall_t)) * area
+        + mass_mask * (driving - coeff * mass_temperature[node_cell]) * area
+    )
+    for slot in range(4):
+      alpha = wall_mask * air_weights[:, slot]
+      a_cells = air_cells[:, slot]
+      coeff_grid = coeff_grid.at[a_cells].add((alpha * c_eff) * area)
+      driving_grid = driving_grid.at[a_cells].add(
+          (alpha * (q_lwx + c_eff * temperature[a_cells])) * area
+      )
+    return coeff_grid, driving_grid
 
   def _device_timestep(
       self,
@@ -260,7 +313,7 @@ class JaxDeviceResidentSimulator(jax_simulator.JaxSimulator):
 
     def _body(state):
       iteration, temperature, mass_temperature, *_ = state
-      coefficient, driving, is_wall = self._radiation_terms(
+      lwx_coeff_grid, lwx_driving_grid = self._radiation_grid_terms(
           resident, temperature, mass_temperature
       )
       (
@@ -276,9 +329,8 @@ class JaxDeviceResidentSimulator(jax_simulator.JaxSimulator):
           input_q,
           resident['storage_per_volume'],
           mass_temperature,
-          coefficient,
-          driving,
-          is_wall,
+          lwx_coeff_grid,
+          lwx_driving_grid,
           ambient_temperature,
           convection_coefficient,
           exterior_forcing,

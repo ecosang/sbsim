@@ -156,11 +156,20 @@ class GroupedJaxSimulatorTest(parameterized.TestCase):
         poa_irradiance=poa,
     )
     self.assertGreater(native.mass_gain.sum(), 0.0)
+    h = 12.0
+    slope = grouped_jax_simulator._SLOPE
+    gw = native.wall_conductance
+    gc = h * native.exposed_area
+    phi = np.where(
+        gw > 0.0,
+        gw / np.where(gw > 0.0, gw + gc + slope * native.emission, 1.0),
+        1.0,
+    )
     expected = np.zeros(system.storage.size)
     np.add.at(
         expected,
         system.groups,
-        native.shortwave_air_gain.ravel()[system.active],
+        (phi * native.shortwave_air_gain).ravel()[system.active],
     )
     np.add.at(
         expected,
@@ -237,6 +246,77 @@ class GroupedJaxSimulatorTest(parameterized.TestCase):
         set(sim.building.get_zone_average_temps()), set(sim.hvac.vavs)
     )
     self.assertTrue(np.isfinite(sim.building.temp).all())
+
+  def test_coarse_grid_matches_fine_grid_with_surface_node_elimination(self):
+    """0.5 m (2-cell) and 0.1 m (8-cell) 0.75 m walls agree under LW cooling."""
+
+    def _cooldown(cv_cm, wall_cells):
+      room_cells = round(400 / cv_cm)
+      n = room_cells + 2 * wall_cells + 2
+      plan = np.full((n, n), 2)
+      plan[1:-1, 1:-1] = 1
+      plan[
+          1 + wall_cells : -1 - wall_cells, 1 + wall_cells : -1 - wall_cells
+      ] = 0
+      floor = building.FloorPlanBasedBuilding(
+          cv_size_cm=cv_cm,
+          floor_height_cm=300,
+          initial_temp=294.0,
+          inside_air_properties=building.MaterialProperties(50.0, 700.0, 1.0),
+          inside_wall_properties=building.MaterialProperties(0.05, 700.0, 1.0),
+          building_exterior_properties=building.MaterialProperties(
+              0.05, 700.0, 1.0
+          ),
+          floor_plan=plan,
+          zone_map=plan.copy(),
+          buffer_from_walls=0,
+          include_exterior_radiative_heat_transfer=True,
+      )
+      start = pd.Timestamp('2024-01-15 00:00', tz='UTC')
+      hvac = hvac_floorplan_based.FloorPlanBasedHvac(
+          air_handler.AirHandler(0.85, 288.15, 289.15, 600.0, 0.7, 1.0),
+          boiler.Boiler(350.0, 3.0, 0.6),
+          setpoint_schedule.SetpointSchedule(
+              6, 22, (294.15, 297.15), (292.15, 299.15), time_zone=start.tz
+          ),
+          0.1,
+          0.005,
+          list(floor.get_zone_average_temps()),
+      )
+      sim = grouped_jax_simulator.GroupedJaxSimulator(
+          floor,
+          hvac,
+          weather_controller.WeatherController(273.15, 273.15),
+          300,
+          1e-6,
+          100,
+          100,
+          start,
+          grouped=True,
+          wall_depth_cells=wall_cells,
+          include_interior_mass=True,
+          interior_mass=grouped_jax_simulator.InteriorMass(
+              capacity_per_m2=60_000.0,
+              air_conductance_per_m2=3.0,
+              exposed_area_per_m2=1.0,
+              emissivity=0.9,
+          ),
+          include_interior_radiative_heat_transfer=True,
+          include_exterior_radiative_heat_transfer=True,
+          linearized_radiative_heat_transfer=True,
+          solver_method='sparse_lu',
+      )
+      for _ in range(72):  # 6 hours
+        self.assertTrue(
+            sim.finite_differences_timestep(
+                ambient_temperature=273.15, convection_coefficient=100.0
+            )
+        )
+      return next(iter(sim.building.get_zone_average_temps().values()))
+
+    t_coarse = _cooldown(50, 2)  # (2 - 0.5) * 0.50 = 0.75 m
+    t_fine = _cooldown(10, 8)  # (8 - 0.5) * 0.10 = 0.75 m
+    self.assertAlmostEqual(t_coarse, t_fine, delta=0.1)
 
 
 if __name__ == '__main__':

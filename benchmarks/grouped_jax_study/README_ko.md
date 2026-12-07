@@ -133,12 +133,10 @@ GPU 실행은 JAX가 지원 장치를 인식하는 환경에서 `platform='gpu'`
 행렬 유도와 예제는
 [`benchmarks/grouped_jax_study/HEAT_BALANCE_EQUATIONS_ko.md`](HEAT_BALANCE_EQUATIONS_ko.md),
 기존 평면의 그룹 지도 및 과거 SAC 결과는
-[`benchmarks/grouped_jax_study/LUMPED_MODEL_ko.md`](LUMPED_MODEL_ko.md)에 있다.
-공간·시간별 오차 꼬리, 축소 상태의 의미, 동일 sparse-LU 선형·비선형 보조 실험과 고정 HVAC 물리 재생·독립 폐루프
-rollout의 구분은 상세 [full–grouped 분석](GROUPED_FULL_ANALYSIS_ko.md)과 그
-[CSV/JSON/PNG 산출물](results/grouped_full_analysis/analysis_summary.json)에 있다. 저장된
-100존 사례에서 grouped 복사를 비선형으로 바꿔도 0.102 K 수준의 차이는 거의 그대로 남았으며, 공기·외피·질량 각각의 기여율은
-아직 분리하지 않았다.
+[`benchmarks/grouped_jax_study/LUMPED_MODEL_ko.md`](LUMPED_MODEL_ko.md)에 있다. 같은
+디퓨저 열 입력을 재생한 최신 full–grouped 비교는
+[`results/physics_matched_2cv/REPORT_ko.md`](results/physics_matched_2cv/REPORT_ko.md)에
+있다.
 
 ## 작은 합성 평면에서 실행
 
@@ -225,12 +223,12 @@ SAC 결과의 학습 장치가 다르면 새 `--output`을 지정해 두 측정�
 
 ## 결과 파일 읽기
 
-이번 CPU 측정의 timing·physics·SAC 통합 보고서는
-[`results/cpu/REPORT_ko.md`](results/cpu/REPORT_ko.md)다. 그림 세 장이 본문에 삽입돼 있다. 개별
-실행의 원자료는 [`results/timing_cpu/`](results/timing_cpu/),
-[`results/physics_cpu/`](results/physics_cpu/),
-[`results/sac_cpu/`](results/sac_cpu/)에 있다. 통합 보고서는 이 세 디렉터리를
-`python -m benchmarks.grouped_jax_study.report --output <새 디렉터리> <세 디렉터리>`로 다시
+최신 physics 측정(100존, CPU)의 보고서는
+[`results/physics_matched_2cv/REPORT_ko.md`](results/physics_matched_2cv/REPORT_ko.md)이며,
+원자료와 그림은 같은 디렉터리에 있다. Grouped JAX와 EnergyPlus의 존 수 sweep은 `results/sweep_*/`에 있고
+[`results/sweep_cpu_vs_gpu/`](results/sweep_cpu_vs_gpu/)에 요약돼 있다. 통합 보고서는 실행
+디렉터리들에서
+`python -m benchmarks.grouped_jax_study.report --output <새 디렉터리> <실행 디렉터리들>`로 다시
 만들 수 있다.
 
 다음 경로는 `--output`으로 넘긴 디렉터리 기준이다. 실행한 부분의 결과만 생성된다.
@@ -277,8 +275,54 @@ JAX_GPU_PYTHON="${JAX_GPU_PYTHON:-$PWD/.venv/jax_cuda/bin/python}"
 ```
 
 각 섹션이 끝날 때마다 `summary.json`과 영어 `REPORT.md`, 한국어 `REPORT_ko.md`가 갱신된다. GPU에서 희소
-직접 풀이를 측정하려면 CUDA `spsolve` 지원 환경에서 `--physics-grouped-method spsolve`를 지정한다. 현재
-저장된 [`results/gpu/summary.json`](results/gpu/summary.json)과
-[`results/gpu/REPORT_ko.md`](results/gpu/REPORT_ko.md)는 JAX 0.4.34가 NVIDIA
-GeForce RTX 3080을 사용한 timing·physics 결과를 담고 있다. GPU SAC 결과는 아직 이 디렉터리의 완료 결과에
-포함되지 않았다.
+직접 풀이를 측정하려면 CUDA `spsolve` 지원 환경에서 `--physics-grouped-method spsolve`를 지정한다.
+
+## 격자 크기 sweep
+
+`run_sweeps_grid_cpu.sh`(`run_sweeps_grid.sh`를 감싼다)는 여러 격자 크기의 grouped JAX를 존
+수별로 EnergyPlus와 7일 에피소드에서 비교하고, 격자가 Full JAX 대 Grouped JAX 온도 차이에 주는 영향을 잰다.
+`run.py`의 `--cv-size-m` 옵션이 셀 크기를 정한다. 따로 묶는 벽 층 수는 격자를
+따라가므로(`--wall-depth-cells`, 기본값은 외벽 두께 / 셀 크기), 0.25 m와 0.125 m에서도 두께 1.0 m 외벽이
+모두 그룹화된다.
+
+```bash
+benchmarks/grouped_jax_study/run_sweeps_grid_cpu.sh [출력 디렉터리]
+python benchmarks/grouped_jax_study/plot_grid_sweep.py <출력 디렉터리>
+```
+
+기본값은 격자 `0.5 0.25 0.125` m, timing·SAC 존 수 `1 10 50 100`, 3회 반복, Full 대 Grouped
+비교 존 수 `4 16`(`PHYSICS_ZONES`)이다. EnergyPlus는 격자가 없어서 존 수마다 `BASE_GRID`에서 한 번만
+실행하며 모든 그림의 기준선이다. SAC를 건너뛰려면 `SAC=0`을 지정하고, 다른 변수는 `run_sweeps_grid.sh` 머리말을
+본다. 그림은 `<출력 디렉터리>/plots/`의 `grid_timing`, `grid_sac`, `grid_sensitivity`(PNG와
+PDF)다.
+
+### 표면 노드($T_s$) 대수 소거와 격자 민감도 개선
+
+장파 복사를 벽 셀 중심 $T_w$에서 직접 평가하면 셀 중심과 물리 표면 사이의 반셀 벽 열저항 ($0.50\ \text{m}$ 격자에서
+$\ell_w / 2 = 0.25\ \text{m}$, 2셀 $0.75\ \text{m}$ 벽 전체 열저항의 약 1/3)을 건너뛰게 되어 성긴
+격자에서 방이 과도하게 빨리 식는다. 현재 `GroupedJaxSimulator`와 `grouped_heat_balance`를 포함한 모든
+SBSim 솔버는 상태 변수를 추가하지 않고 외측·실내 벽면의 질량 없는 표면 온도 $T_s$를 대수적으로 소거한다.
+
+- **외측 벽면**: 벽 흡수 일사, 외부 장파 방출, 외기 대류를 $\phi = G_w / (G_w + G_c + sE)$로 감쇠해 반셀
+    전도 저항을 반영하며, 창 투과 일사는 감쇠 없이 실내 공기/열질량으로 그대로 전달한다.
+- **실내 벽면**: 면적비 엔클로저에 슈어 보수(Woodbury 항등식)를 적용해 대칭·에너지 보존 연산자
+    $R_{\mathrm{int}} = L_{\mathrm{int}} - F_{\mathrm{eff}}^{\mathsf{T}} F_{\mathrm{eff}}$를
+    구성한다. 기존 벽–공기 전도 간선 외에 추가 fill-in이 없고, Galerkin 그룹 투영
+    ($P^{\mathsf{T}} R_{\mathrm{full}} P = R_{\mathrm{grouped}}$)이 정확히 성립하며, JAX
+    CG에서는 `local_system` 하나의 padded-gather 곱으로 합쳐 계산한다.
+- **격자 민감도 핵심 발견**:
+    1. 물리 벽 두께를 $0.75\ \text{m}$로 고정한 경량
+        단열벽($k = 0.05\ \text{W/(m}\cdot\text{K)}$,
+        $\rho c = 700\ \text{J/(m}^3\cdot\text{K)}$) 24시간 냉각 실험에서, 0.50 m
+        Grouped-JAX(2셀 벽)와 0.10 m Full-JAX(8셀 벽)의 오차가 **RMSE 0.02–0.06 K** 수준으로
+        줄어든다.
+    2. 열용량이 큰 조적/콘크리트 벽($\rho c \sim 10^6\ \text{J/(m}^3\cdot\text{K)}$)에서는 복사 반셀
+        우회 오차는 제거되고, 2셀 벽 내부 열용량의 비정상 열확산 이산화 오차만 남는다 (2셀 약 0.11 K RMSE → 4셀 0.02
+        K → 5셀 0.01 K).
+    3. `run.py`의 격자 스윕에서 `exterior_wall_thickness_m = 1.0`은 실제 FVM 벽 두께를
+        $1.0 - 0.5\,\Delta x$($0.50\ \text{m}$에서 $0.75\ \text{m}$,
+        $0.25\ \text{m}$에서 $0.875\ \text{m}$, $0.125\ \text{m}$에서
+        $0.9375\ \text{m}$)로 변화시키므로, 서로 다른 격자 간 온도 차이에는 이 물리 벽 두께 변화도 함께 포함된다.
+
+상세 유도는 [`HEAT_BALANCE_EQUATIONS_ko.md`](HEAT_BALANCE_EQUATIONS_ko.md) 3절에 정리되어
+있다.

@@ -426,6 +426,10 @@ class Simulator:
       coefficient, driving = self._sweep_exterior_air_terms
       denominator += coefficient[x, y]
       neighbor_transfer += driving[x, y]
+    lwx_coeff, lwx_driving = self._get_longwave_terms(temperature_estimates)
+    if lwx_coeff is not None:
+      denominator += lwx_coeff[x, y]
+      neighbor_transfer += lwx_driving[x, y]
 
     return neighbor_transfer / denominator
 
@@ -717,31 +721,12 @@ class Simulator:
       # Heat flux from interior mass to air CV
       neighbor_transfer += interior_mass_temp * interior_mass_conductance
 
-    # Interior longwave radiation, split into the part that scales with this
-    # CV's own temperature and the part driven by the rest of the enclosure.
-    # See _get_longwave_terms for why the split is worth making and why an
-    # interior mass node cannot use it.
-    coefficient, driving, is_wall_node = self._get_longwave_terms(
-        temperature_estimates
-    )
+    # Interior longwave radiation with surface-node elimination.
+    lwx_coeff, lwx_driving = self._get_longwave_terms(temperature_estimates)
     q_lwx = 0.0
-    if coefficient is not None:
-      # q_lwx_idx is -1 if the CV does not have LWX
-      q_lwx_idx = self.building.lwx_index[x, y]
-      if q_lwx_idx != -1:
-        area = delta_x * z
-        if is_wall_node[q_lwx_idx]:
-          # This CV's temperature is the one the surface radiates at, so its
-          # own term belongs on the diagonal.
-          denominator += coefficient[q_lwx_idx] * area
-          q_lwx = driving[q_lwx_idx] * area
-        else:
-          # An interior mass node radiates at its mass temperature, which this
-          # balance does not solve for, so recover the explicit flux.
-          node_temp = self.building.interior_mass_temp[x, y]
-          q_lwx = (
-              driving[q_lwx_idx] - coefficient[q_lwx_idx] * node_temp
-          ) * area
+    if lwx_coeff is not None:
+      denominator += lwx_coeff[x, y]
+      q_lwx = lwx_driving[x, y]
 
     return (
         neighbor_transfer + thermal_source + retained_heat + q_lwx
@@ -788,41 +773,15 @@ class Simulator:
 
   def _get_longwave_terms(
       self, temperature_estimates: np.ndarray
-  ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-    """Returns the interior longwave exchange, split and held for one sweep.
-
-    The exchange couples every surface of an enclosure to every other, so
-    evaluating it costs a dense matrix product over the enclosure. Asking for
-    it once per CV, as this used to, repeats that product once for every CV in
-    the grid and throws most of the answer away; on a 23x12 grid with 146
-    enclosure nodes it was 71% of a sweep. One product per sweep is enough.
-
-    Doing it once per sweep evaluates the exchange at the field as it stood
-    when the sweep started rather than at the partially updated field, so the
-    radiation is Jacobi where the conduction is Gauss-Seidel. The fixed point
-    is the same either way, since at convergence the field stops moving.
-
-    The result is cached only for the duration of a sweep. An estimator called
-    on its own recomputes it, which is slower but cannot read a stale field.
-
-    Args:
-      temperature_estimates: Current temperature estimate for each CV.
-
-    Returns:
-      The coefficient [W/m^2/K], driving flux [W/m^2] and interior wall mask
-      from get_longwave_interior_radiative_exchange_terms, or a
-      triple of None when the building has no radiative heat transfer.
-    """
+  ) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Returns surface-eliminated interior longwave grid terms for one sweep."""
     if self._longwave_terms is not None:
       return self._longwave_terms
     # Checking for the attribute because FloorPlanBasedBuilding implements
     # include_radiative_heat_transfer but the base Building does not.
     if not getattr(self.building, 'include_radiative_heat_transfer', False):
-      return None, None, None
-    get_exchange_terms = (
-        self.building.get_longwave_interior_radiative_exchange_terms
-    )
-    return get_exchange_terms(temperature_estimates)
+      return None, None
+    return self.building.get_longwave_interior_grid_terms(temperature_estimates)
 
   @property
   def include_exterior_radiative_heat_transfer(self) -> bool:
@@ -840,16 +799,21 @@ class Simulator:
     active = building.len_neighbors >= 2
     z = building.floor_height_cm / 100.0
     face_areas = np.zeros((4,) + floor_plan.shape)
+    wall_conductance = np.zeros(floor_plan.shape)
     for x, y in zip(*np.where(active & (glass | wall))):
       neighbors = {tuple(n) for n in building.neighbors[x][y]}
       if len(neighbors) == 4:
         continue
       u, v = self._get_cv_dimensions((x, y))
+      k_cv = float(building.conductivity[x, y])
       for i, (dx, dy) in enumerate(
           building_radiation_utils.FOUR_CONNECTED_DIRECTIONS
       ):
         if (x + dx, y + dy) not in neighbors:
-          face_areas[i, x, y] = (u if dx else v) * z
+          face_area = (u if dx else v) * z
+          length = v if dx else u
+          face_areas[i, x, y] = face_area
+          wall_conductance[x, y] += face_area / (length / (2.0 * k_cv))
 
     wall_properties = building.exterior_wall_radiative_properties
     glass_properties = building.fenestration_radiative_properties
@@ -882,6 +846,8 @@ class Simulator:
             if building.include_interior_mass
             else np.zeros(floor_plan.shape, dtype=bool)
         ),
+        exposed_area=exposed_area,
+        wall_conductance=wall_conductance,
     )
 
   def _prepare_exterior_radiation(
@@ -927,8 +893,10 @@ class Simulator:
     # Cleared afterwards so nothing outside the sweep can read it back.
     self._longwave_terms = self._get_longwave_terms(temperature_estimates)
     if self._exterior_forcing is not None:
-      self._sweep_exterior_air_terms = (
-          self._exterior_forcing.linearized_air_terms(temperature_estimates)
+      self._sweep_exterior_air_terms = self._exterior_forcing.surface_air_terms(
+          temperature_estimates,
+          ambient_temperature,
+          convection_coefficient,
       )
     try:
       for x in range(nrows):

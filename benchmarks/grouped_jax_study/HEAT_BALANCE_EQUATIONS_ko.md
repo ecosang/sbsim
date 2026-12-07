@@ -64,8 +64,8 @@ $$
 $(9.54545,\; 7.84091)$이다. 다시 셀에 복사해 원래 방정식에 넣으면 잔차가 약
 $(+0.56818,\; -0.56818,\; 0)$이고, 그룹별 잔차는 반올림 오차 범위에서 0이다.
 
-기존 100존·0.50 m 사무실 예제에서는 $P$가 $10{,}101\times521$이고, 공기·벽·창의 열수지는
-$521\times521$이다. 존당 유효 질량 상태 하나를 붙이면 행렬은 $621\times621$이 된다. 그룹은 ㄴ자 모양이어도 된다.
+현재 100존·0.50 m 사무실 예제에서는 $P$가 $10{,}509\times689$이고, 공기·벽·창의 열수지는
+$689\times689$이다. 존당 유효 질량 상태 하나를 붙이면 행렬은 $789\times789$가 된다. 그룹은 ㄴ자 모양이어도 된다.
 **행렬의 인덱스는 그룹 번호**다. 원래 격자에서 두 그룹 사이에 접촉면이 있으면 두 그룹 간 전도 항을 추가한다. 이웃이 여러 개인 그룹도
 같은 희소 행렬에 표현할 수 있다. 방 안의 장파복사는 접촉면을 공유하지 않는 표면도 연결한다.
 
@@ -109,10 +109,111 @@ $$
 
 ### 외부 장파와 단파
 
-외기에 노출된 벽이나 창의 바깥 방향 순방출은 $E_i(T_i^4-T_{\mathrm{rad}}^4)$다.
-$E_i=\sigma\epsilon_i a_i$는 해당 그룹의 노출 면을 합산한 값이다. $T_{\mathrm{rad}}^4$는 알려진
-하늘·지면·외기 온도의 4제곱을 가중 평균해 정한다. 따라서 $E_iT_i^4$는 좌변의 복사 행렬 대각항에 들어가고, 알려진
-$E_iT_{\mathrm{rad}}^4$는 우변에 남는다. 흡수·투과 일사인 **단파도 별도 우변 열원으로 유지**한다. 외부 열원 계산은
+외기에 노출된 벽이나 창의 복사는 벽 셀 중심 $T_w$가 아니라 **바깥쪽 물리 표면** $T_s$에서 일어난다. 셀 중심에서 바깥 표면까지의
+반셀 전도 컨덕턴스를 $G_w = 2 k_w A_f / \ell_w$, 외기 대류 컨덕턴스를
+$G_c = h_{\mathrm{out}} A_f$, 외부 복사 계수를 $E = \sigma\epsilon A_f$라 하자. 질량이 없는 외측
+표면 $T_s$에서의 에너지 균형은
+
+$$
+G_w(T_s - T_w) + G_c(T_s - T_{\mathrm{out}}) + E\left(T_s^4 - T_{\mathrm{rad}}^4\right) = Q_{\mathrm{sol,abs}}
+$$
+
+이다. $T_s^4$를 기울기 $s$로 선형화해 $T_s$를 대수적으로 소거하면 새로운 상태 변수를 추가하지 않고도 반셀 열저항을 반영할 수
+있다. 표면-셀 전달 계수를
+
+$$
+\phi = \frac{G_w}{G_w + G_c + sE} \in (0, 1)
+$$
+
+로 정의하고 $T_s$를 셀 중심으로 들어가는 열유속 $q_{s\to w}=G_w(T_s-T_w)$에 대입하면 유효 셀 중심 경계 항은 다음과
+같다.
+
+$$
+G_{\mathrm{amb,eff}} = \phi G_c, \qquad
+E_{\mathrm{eff}} = \phi E, \qquad
+Q_{\mathrm{sol,eff}} = \phi Q_{\mathrm{sol,abs}}.
+$$
+
+벽이 두껍거나 단열성이 높을수록($G_w \ll G_c + sE$) $\phi \ll 1$이 되어, 흡수 일사와 하늘 복사 냉각이 반셀 벽
+열저항을 우회하지 않고 물리적으로 감쇠되어 셀 중심에 전달된다. 격자를 세분화하면($\ell_w \to 0$, $G_w \to \infty$)
+$\phi \to 1$로 수렴해 기존 셀 중심 수식과 일치한다. 창을 통해 실내 공기나 내부 열질량으로 직접 투과하는 단파 일사는 불투명 벽의
+반셀을 거치지 않으므로 감쇠 없이 그대로 유지한다.
+
+### 실내 표면 노드($T_s$) 대수 소거
+
+실내 장파 복사를 벽 셀 중심 $T_w$에서 평가해 곧바로 벽 셀 $w$에 주입하면 **실내쪽** 벽–공기 경계에서도 동일한 반셀
+우회(half-cell bypass)가 발생한다. 0.50 m 격자의 2셀(0.75 m) 벽에서는 실내 반셀(0.25 m)을 건너뛰게 되어 복사
+경로에서 벽 전체 열저항의 약 1/3이 빠진다.
+
+벽 셀 $w_k$와 인접 실내 공기 셀 $a_k$ 사이의 각 실내 벽/창 면 $k$에 대해 벽 반셀 전도 컨덕턴스를
+$G_{w,k} = 2 k_{w,k} A_{f,k}/\ell_{w,k}$, 공기 반셀(경계막) 컨덕턴스를
+$G_{a,k} = 2 k_{a,k} A_{f,k}/\ell_{a,k}$라 하자. 복사가 없을 때 면 컨덕턴스는 직렬 합성인
+$G_{\mathrm{ser},k} = G_{w,k} G_{a,k}/(G_{w,k} + G_{a,k})$다. 벽–공기 경계에 질량이 없는 표면
+온도 $T_{s,k}$를 도입하면 표면 에너지 균형은
+
+$$
+G_{w,k}(T_{s,k} - T_{w_k}) + G_{a,k}(T_{s,k} - T_{a_k}) + q_{k,\mathrm{out}}^{\mathrm{LW}}(\mathbf{T}_s) = 0
+$$
+
+이다. 총 표면 컨덕턴스와 전도 분배 비율을
+
+$$
+G_{s,k} = G_{w,k} + G_{a,k}, \qquad
+\beta_k = \frac{G_{w,k}}{G_{s,k}} \in (0, 1), \qquad
+1 - \beta_k = \frac{G_{a,k}}{G_{s,k}}
+$$
+
+로 정의하고 $T_{s,k}$에 대해 풀면
+$T_{s,k} = \bar{T}_k - q_{k,\mathrm{out}}^{\mathrm{LW}} / G_{s,k}$가 된다. 여기서
+$\bar{T}_k = \beta_k T_{w_k} + (1-\beta_k) T_{a_k}$는 전도 가중 표면 온도다(내부 열질량 노드는
+$\beta_m = 1$, $G_{s,m} = \infty$이므로 $T_{s,m} = T_m$). $T_{s,k}$를 소거하면 직렬 전도·대류
+항 $G_{\mathrm{ser},k}(T_{w_k} - T_{a_k})$은 그대로 유지되면서, 순 장파 방출 열량
+$q_{k,\mathrm{out}}^{\mathrm{LW}}$이 벽 셀 $w_k$에 $\beta_k$, 인접 공기 셀 $a_k$에
+$1-\beta_k$ 비율로 정확히 분배된다.
+
+면적비 엔클로저 행렬
+$R_{\mathrm{zone}} = \sigma[\operatorname{diag}(w) - w w^{\mathsf{T}}/\sum w]$에
+대해 질량 없는 표면 노드 $\mathbf{T}_s$의 슈어 보수(Schur complement, Woodbury 행렬 항등식)를 적용하면,
+**새로운 상태 변수를 전혀 추가하지 않고** 원래 셀 중심 온도 $\mathbf{T}$에 대한 대칭·양반정치(PSD) 표면 소거 연산자를
+얻는다.
+
+$$
+R_{\mathrm{zone,eff}} = \underbrace{\sum_{k \in z} \sigma \tilde{w}_k \mathbf{p}_k \mathbf{p}_k^{\mathsf{T}}}_{L_{\mathrm{int},z}\text{ (기존 벽–공기 간선의 국소 항)}}
+- \underbrace{\frac{\sigma}{\sum_{j \in z} \tilde{w}_j}
+\left(\sum_{k \in z} \tilde{w}_k \mathbf{p}_k\right)
+\left(\sum_{k \in z} \tilde{w}_k \mathbf{p}_k\right)^{\mathsf{T}}}_{F_{\mathrm{eff},z}^{\mathsf{T}} F_{\mathrm{eff},z}\text{ (방당 rank-1)}}
+$$
+
+여기서 $\mathbf{p}_k = \beta_k \mathbf{e}_{w_k} + (1-\beta_k)\mathbf{e}_{a_k}$는 셀
+중심 온도를 $\bar{T}_k$로 사상하는 벡터이고, 축소된 복사 가중치는 다음과 같다.
+
+$$
+\tilde{w}_k = \frac{w_k}{1 + \dfrac{s\sigma w_k}{G_{s,k}}}.
+$$
+
+이 정식화는 다음 세 가지 구조적 성질을 만족한다.
+
+1. **정확한 에너지 보존**: 모든 $\mathbf{p}_k$의 성분 합이 $1$이므로
+    $R_{\mathrm{zone,eff}} \mathbf{1} = \mathbf{0}$,
+    $\mathbf{1}^{\mathsf{T}} R_{\mathrm{zone,eff}} = \mathbf{0}^{\mathsf{T}}$가
+    성립한다.
+2. **정확한 Galerkin 그룹 투영**: $L_{\mathrm{int},z}$와 $F_{\mathrm{eff},z}$가 면별 벡터
+    $\mathbf{p}_k$로 조립되므로 그룹 투영 시
+    $P^{\mathsf{T}} R_{\mathrm{full}} P = R_{\mathrm{grouped}}$가 기계
+    정밀도($\sim 10^{-21}$)까지 성립한다.
+3. **Fill-in 없음과 rank-1 구조 유지**: 각 $\mathbf{p}_k \mathbf{p}_k^{\mathsf{T}}$는
+    $(w_k, w_k)$, $(a_k, a_k)$ 및 이미 존재하는 전도 간선 $(w_k, a_k)$에만 값을 더하므로
+    $L_{\mathrm{int}}$가 새로운 희소 간선을 만들지 않으며, 방 전체 복사 결합도 정확히
+    rank-1($F_{\mathrm{eff},z}^{\mathsf{T}} F_{\mathrm{eff},z}$)을 유지한다.
+
+반복형 셀 중심 솔버(`SimulatorFlexibleGeometries`, `NumpyScipySimulator`,
+`CachedLUSimulator`, `JaxSimulator`, `JaxDeviceResidentSimulator`,
+`TFSimulator`, `TFDeviceResidentSimulator`, `TFCoupledInteriorMassSimulator`)에서는
+매 스텝 `ExteriorRadiationForcing.surface_air_terms()`와
+`Building.get_longwave_interior_grid_terms()`가 2회 secant/Newton 갱신으로 동일한 비선형
+$T_s$ 표면 균형을 푼다. `grouped_heat_balance.py`에서는 외부 $\phi$ 감쇠와 실내 Woodbury 연산자
+$R_{\mathrm{int}} = L_{\mathrm{int}} - F_{\mathrm{eff}}^{\mathsf{T}} F_{\mathrm{eff}}$를
+`HeatBalance`에 직접 조립한다. 외부 열원 계산은
 `smart_control/simulator/building_radiation_utils.py`의
 `ExteriorRadiationGeometry.forcing()`에 있다.
 
@@ -587,13 +688,17 @@ $\delta$를 다시 푼다. 새 온도의 4제곱을 반영한 온도 변화가 �
 스텝의 외기온도, 일사와 HVAC 열량이 우변만 바꾼다. 현재 모델에서 외기 대류 계수가 달라지면 그 값에 맞는 행렬을 다시 준비한다. 선형
 모델의 기본 사용법과 새 비교 결과 경로는 `benchmarks/grouped_jax_study/README_ko.md`에 있다.
 
-JAX CG는 방 안의 복사 행렬을 직접 곱하는 대신, 각 존의 $w$로 만든 벡터
-$W_z=\sqrt{\sigma/\sum_{i\in z} w_i}\,w^{\mathsf{T}}$를 사용한다. 각 $W_z$를 전체 상태 인덱스로
-배치해 행렬 $W$를 만들면 $Rx=\operatorname{diag}(r)x-W^{\mathsf{T}}(Wx)$다. $r$에는 실내 방출
-대각항과 외부 장파 대각항을 더한다. `grouped_heat_balance.py`가 이 인자를 만들고
-`grouped_jax_simulator.py`의 `_make_device_step()`이 이를 적용한다. 짧은 희소 행의 인덱스와 계수도 한
-번 준비해 CG에서는 이웃의 값을 읽어 곱한다. 같은 선형식을 사용하면서 전체 격자에서 한 방의 모든 복사면 쌍을 반복해서 순회하는 비용을
-줄인다.
+JAX CG는 방 안의 밀집 복사 행렬을 직접 곱하는 대신, 표면 소거 분해식
+$Rx = L_{\mathrm{int}} x + \operatorname{diag}(r_{\mathrm{ext}})x - W^{\mathsf{T}}(Wx)$를
+사용한다. 여기서 각 존의 rank-1 행은
+$W_z = \sqrt{\sigma/\sum_{j\in z} \tilde{w}_j}\,\sum_{k\in z} \tilde{w}_k \mathbf{p}_k^{\mathsf{T}}$이고,
+$r_{\mathrm{ext}}$는 $\phi$로 감쇠된 외부 장파 대각항,
+$L_{\mathrm{int}}$(`radiation_local`)는 기존 벽–공기 간선의 국소
+$\mathbf{p}_k \mathbf{p}_k^{\mathsf{T}}$ 항이다. $L_{\mathrm{int}}$는 `conduction`
+외에 새 그래프 간선을 추가하지 않으므로, `grouped_jax_simulator.py`의 `_make_device_step()`은 CG 내부
+루프에서 $A_0 + s L_{\mathrm{int}} + s \operatorname{diag}(r_{\mathrm{ext}})$를 하나의
+padded-gather 희소 연산자(`local_system`)로 합쳐 계산한다. 이로써 별도 CSR 곱셈 오버헤드를 없애면서 동일한 선형
+시스템을 유지하고, 전체 격자에서 방 안 모든 복사면 쌍을 순회하는 비용을 줄인다.
 
 ### 현재 벤치마크의 상태 수와 결과
 
@@ -601,13 +706,13 @@ $W_z=\sqrt{\sigma/\sum_{i\in z} w_i}\,w^{\mathsf{T}}$를 사용한다. 각 $W_z$
 `_SbsimOffice`에서 `GroupedJaxSimulator`를 호출한다. SAC는 같은 폴더의 `train.py`와 `sac.py`가
 담당하고, EnergyPlus 환경은 `eplus_env.py`의 별도 프로세스가 실행한다.
 
-저장된 100존·0.50 m 사무실 결과에서 공기·벽·창·내부 열질량을 포함한 온도 상태는 전체 격자 **18,101개**, 그룹 격자
-**621개**다. 두 모델의 `thermal_node_count`와 `mass_node_count`는 각 실행의 `summary.json`에도
+저장된 100존·0.50 m 사무실 결과에서 공기·벽·창·내부 열질량을 포함한 온도 상태는 전체 격자 **18,509개**, 그룹 격자
+**789개**다. 두 모델의 `thermal_node_count`와 `mass_node_count`는 각 실행의 `summary.json`에도
 기록된다. 전체 격자는 활성 공기 셀의 질량을 개별 상태로 두고, 그룹 격자는 공기 그룹별로 질량 상태를 합친다.
 
-같은 7일 디퓨저 열량을 재생한 CPU·GPU 보고서에서는 그룹 선형 대 전체 비선형의 존 온도 평균 절대 오차가 **0.1022 K**, 최대
-오차가 **0.5597 K**였다. 이것은 저장된 시나리오의 측정치이며, 다른 평면·기상·제어 조건의 오차 한도는 아니다. 실행 시점과 장치에
-따른 시간은 `results/cpu/REPORT_ko.md`와 `results/gpu/REPORT_ko.md`에서 확인한다.
+같은 7일 디퓨저 열량을 재생한 보고서(`results/physics_matched_2cv/REPORT_ko.md`)에서는 그룹 선형 대 전체
+비선형의 존 온도 평균 절대 오차가 **0.0292 K**, 최대 오차가 **0.2269 K**였다. 이것은 저장된 시나리오의 측정치이며, 다른
+평면·기상·제어 조건의 오차 한도는 아니다.
 
 현재 스텝이 설정한 수렴 조건을 만족하지 못하면 `finite_differences_timestep()`이 오류를 발생시킨다. 마지막 풀이
 횟수와 최대 온도 보정량은 `last_solve_count`, `last_outer_iteration_count`,
@@ -636,10 +741,10 @@ $$
 $(2\cdot621+100)\times621=1{,}342\times621$이다. 묶음이 줄면 이 행렬 곱이 작아지고, 격자를 세분화해 벽
 상태를 많이 추가하면 연산과 메모리가 함께 커진다.
 
-100존·0.50 m 예제의 실제 조립 행렬도 확인했다. $P$에는 활성 셀마다 하나씩 **10,101개**, $521\times521$
-전도·저장 행렬에는 **2,521개**, 질량과 선형 장파를 포함한 $621\times621$의 $M$에는 \*\*5,573개(전체 원소의
-1.45%)\*\*가 0이 아닌 값이다. 이 개수는 LU 분해 전이다.
+100존·0.50 m 예제의 실제 조립 행렬도 확인했다. 현재 모델에서 $P$에는 활성 셀마다 하나씩 **10,509개**, 질량을 포함한
+$789\times789$ 전도·저장 행렬에는 **3,653개**, 질량과 선형 장파를 포함한 $789\times789$의 $M$에는
+\*\*6,405개(전체 원소의 1.03%)\*\*가 0이 아닌 값이다. 이 개수는 LU 분해 전이다.
 
-당시 공통 시나리오에서는 벽·창 물성, 면적, 5분 간격과 외기 대류 계수를 고정하고 우변의 기상과 HVAC 열량을 바꿨다. 계산 시간과 격자별
-상태 수는 `results/cpu/REPORT_ko.md`, 그룹 지도는 `LUMPED_MODEL_ko.md`, 기존 실행 코드와 명령은
-`README_ko.md`에 있다.
+당시 공통 시나리오에서는 벽·창 물성, 면적, 5분 간격과 외기 대류 계수를 고정하고 우변의 기상과 HVAC 열량을 바꿨다. 계산 시간과 상태
+수는 `results/physics_matched_2cv/REPORT_ko.md`, 그룹 지도는 `LUMPED_MODEL_ko.md`, 기존
+실행 코드와 명령은 `README_ko.md`에 있다.

@@ -25,12 +25,19 @@ class ExteriorRadiationForcing(NamedTuple):
   """Solar power in W, emission in W/K⁴, and radiant temperature in K.
 
   Fields are NumPy or backend-native arrays. The radiant temperature is scalar.
+  Optional exterior-face geometry fields (`exposed_area`, `wall_conductance`,
+  `exposed_mask`) allow eliminating the massless outer surface node so exterior
+  longwave and absorbed solar radiation pass through the outer half-cell wall
+  resistance in series with convection.
   """
 
   shortwave_air_gain: Any
   emission: Any
   mass_gain: Any
   radiant_temperature: Any
+  exposed_area: Any = None
+  wall_conductance: Any = None
+  exposed_mask: Any = None
 
   def linearized_air_terms(self, temperature, reference_temperature=0.0):
     """Returns diagonal conductance and driving power for the chosen reference.
@@ -49,6 +56,80 @@ class ExteriorRadiationForcing(NamedTuple):
     )
     return conductance, driving
 
+  def surface_air_terms(
+      self,
+      temperature,
+      ambient_temperature,
+      convection_coefficient,
+      reference_temperature=0.0,
+  ):
+    """Returns extra diagonal and RHS after eliminating exterior surface T_s.
+
+    On exposed wall/glazing CVs (`exposed_mask == 1`), the outer surface
+    satisfies:
+      G_w (T_s - T_P) + G_c (T_s - T_amb) + E (T_s⁴ - T_rad⁴) = Q_sol
+    where G_w is the outer half-cell wall conductance and G_c = h * A_exp.
+    Because solvers already include ambient conductance
+    G_amb = G_w G_c / (G_w + G_c), this returns only the additional diagonal
+    delta_G >= 0 and driving delta_b needed to match the exact
+    surface-eliminated flux G_w (T_s - T_P).
+    On unexposed CVs (`exposed_mask == 0`, e.g. indoor air receiving transmitted
+    window solar), delta_G = 0 and delta_b = shortwave_air_gain unchanged.
+    Uses pure elementwise arithmetic to run identically on NumPy, JAX, and TF.
+    """
+    if (
+        self.wall_conductance is None
+        or self.exposed_area is None
+        or self.exposed_mask is None
+    ):
+      return self.linearized_air_terms(temperature, reference_temperature)
+
+    m = self.exposed_mask
+    not_m = 1.0 - m
+    gw = self.wall_conductance
+    gc = convection_coefficient * self.exposed_area
+    e = self.emission
+    q_sol = self.shortwave_air_gain
+    t_rad = self.radiant_temperature
+
+    # Initial secant surface-temperature estimate, then 2 Newton steps for T_s.
+    h0 = e * (t_rad + temperature) * (t_rad * t_rad + temperature * temperature)
+    t_s = (
+        m
+        * (gw * temperature + gc * ambient_temperature + h0 * t_rad + q_sol)
+        / (gw + gc + h0 + not_m)
+        + not_m * temperature
+    )
+    rhs_s = (
+        gw * temperature
+        + gc * ambient_temperature
+        + e * (t_rad * t_rad) * (t_rad * t_rad)
+        + q_sol
+    )
+    for _ in range(2):
+      t_s2 = t_s * t_s
+      f_val = (gw + gc) * t_s + e * t_s2 * t_s2 - rhs_s
+      df_val = gw + gc + 4.0 * e * t_s2 * t_s + not_m
+      t_s = t_s - m * f_val / df_val
+
+    gr = e * (t_rad + t_s) * (t_rad * t_rad + t_s * t_s)
+    gw_gc = gw + gc + not_m
+    gw_gc_gr = gw + gc + gr + not_m
+    phi = m * gw / gw_gc_gr
+    g_amb = m * gw * gc / gw_gc
+    delta_g = m * (gw * gw * gr) / (gw_gc * gw_gc_gr)
+    delta_b = (
+        phi
+        * (
+            gc * (ambient_temperature - reference_temperature)
+            + gr * (t_rad - reference_temperature)
+            + q_sol
+        )
+        - g_amb * (ambient_temperature - reference_temperature)
+        + not_m * q_sol
+    )
+    return delta_g, delta_b
+
 
 @dataclasses.dataclass(frozen=True)
 class ExteriorRadiationGeometry:
@@ -61,6 +142,8 @@ class ExteriorRadiationGeometry:
   transmittance: float
   window_targets: tuple[tuple[np.ndarray, np.ndarray], ...]
   mass_mask: np.ndarray
+  exposed_area: np.ndarray | None = None
+  wall_conductance: np.ndarray | None = None
 
   def forcing(
       self,
@@ -102,12 +185,26 @@ class ExteriorRadiationGeometry:
       else:
         transmitted = window_air_gain(incident)
 
+    exposed_area = (
+        self.exposed_area
+        if self.exposed_area is not None
+        else np.zeros_like(self.emission)
+    )
+    wall_conductance = (
+        self.wall_conductance
+        if self.wall_conductance is not None
+        else np.zeros_like(self.emission)
+    )
+    exposed_mask = (wall_conductance > 0.0).astype(self.emission.dtype)
     return ExteriorRadiationForcing(
         shortwave_air_gain=absorbed
         + np.where(self.mass_mask, 0.0, transmitted),
         emission=self.emission,
         mass_gain=np.where(self.mass_mask, transmitted, 0.0),
         radiant_temperature=surroundings_t4**0.25,
+        exposed_area=exposed_area,
+        wall_conductance=wall_conductance,
+        exposed_mask=exposed_mask,
     )
 
 

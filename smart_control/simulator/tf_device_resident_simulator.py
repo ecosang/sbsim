@@ -200,11 +200,13 @@ class TFDeviceResidentSimulator(tf_simulator.TFSimulator):
         temperature_estimate, mass_temperature
     )
     lwx_coefficient, lwx_driving = self._get_longwave_grid_terms(
-        radiative_temperatures, self._t_floor_height
+        radiative_temperatures,
+        self._t_floor_height,
+        t_temp_grid=temperature_estimate,
     )
     if exterior_forcing is not None:
-      coefficient, driving = exterior_forcing.linearized_air_terms(
-          temperature_estimate
+      coefficient, driving = exterior_forcing.surface_air_terms(
+          temperature_estimate, ambient_temperature, convection_coefficient
       )
       lwx_coefficient += coefficient
       input_q += driving

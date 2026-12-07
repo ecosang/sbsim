@@ -219,12 +219,14 @@ class TFCoupledInteriorMassSimulator(
         temperature_estimate, mass_temperature_estimate
     )
     lwx_coefficient, lwx_driving = self._get_longwave_grid_terms(
-        radiative_temperatures, self._t_floor_height
+        radiative_temperatures,
+        self._t_floor_height,
+        t_temp_grid=temperature_estimate,
     )
     mass_gain = None
     if exterior_forcing is not None:
-      coefficient, driving = exterior_forcing.linearized_air_terms(
-          temperature_estimate
+      coefficient, driving = exterior_forcing.surface_air_terms(
+          temperature_estimate, ambient_temperature, convection_coefficient
       )
       lwx_coefficient += coefficient
       input_q += driving
@@ -565,12 +567,18 @@ def _assemble_coupled_scipy_system(
   matrix_values: list[float] = []
   rhs = np.zeros(system_size, dtype=np.float64)
   floor_height = building.floor_height_cm / 100.0
-  radiation_area = building.cv_size_cm / 100.0 * floor_height
-  radiation_coefficient, radiation_driving, radiation_is_wall = (
-      _radiation_terms(building, air_temperature, mass_temperature)
-  )
+  lwx_coeff_grid = None
+  lwx_driving_grid = None
+  if getattr(building, "include_radiative_heat_transfer", False):
+    lwx_coeff_grid, lwx_driving_grid = (
+        building.get_longwave_interior_grid_terms(
+            air_temperature, mass_temperature
+        )
+    )
   exterior_terms = (
-      exterior_forcing.linearized_air_terms(air_temperature)
+      exterior_forcing.surface_air_terms(
+          air_temperature, ambient_temperature, convection_coefficient
+      )
       if exterior_forcing is not None
       else None
   )
@@ -629,18 +637,9 @@ def _assemble_coupled_scipy_system(
         matrix_rows.append(index)
         matrix_columns.append(mass_index[row, column])
         matrix_values.append(-mass_conductance)
-      if radiation_coefficient is not None:
-        radiation_index = building.lwx_index[row, column]
-        if radiation_index >= 0:
-          coefficient = radiation_coefficient[radiation_index]
-          driving = radiation_driving[radiation_index]
-          if radiation_is_wall[radiation_index]:
-            diagonal += coefficient * radiation_area
-            rhs_value += driving * radiation_area
-          else:
-            rhs_value += (
-                driving - coefficient * mass_temperature[row, column]
-            ) * radiation_area
+      if lwx_coeff_grid is not None:
+        diagonal += lwx_coeff_grid[row, column]
+        rhs_value += lwx_driving_grid[row, column]
       matrix_rows.append(index)
       matrix_columns.append(index)
       matrix_values.append(diagonal)

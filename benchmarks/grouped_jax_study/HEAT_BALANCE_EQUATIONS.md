@@ -90,14 +90,13 @@ the cells and substituting them into the original equations gives residuals of
 approximately $(+0.56818,\; -0.56818,\; 0)$; the group residuals are zero to
 within rounding error.
 
-In the previous 100-zone, 0.50 m office example, $P$ was $10{,}101\times521$,
-and the heat-balance system for air, walls, and windows was $521\times521$.
-Adding one effective mass state per zone makes the matrix $621\times621$. Groups
-may be L-shaped. **Matrix indices are group indices**. If two groups have a
-shared face on the original grid, a conduction term is added between those
-groups. Groups with multiple neighbors can also be represented in the same
-sparse matrix. Indoor longwave radiation also connects surfaces that do not
-share a face.
+In the current 100-zone, 0.50 m office example, $P$ is $10{,}509\times689$, and
+the heat-balance system for air, walls, and windows is $689\times689$. Adding
+one effective mass state per zone makes the matrix $789\times789$. Groups may be
+L-shaped. **Matrix indices are group indices**. If two groups have a shared face
+on the original grid, a conduction term is added between those groups. Groups
+with multiple neighbors can also be represented in the same sparse matrix.
+Indoor longwave radiation also connects surfaces that do not share a face.
 
 `grouped_heat_balance.assemble()` handles state-wise summation and sparse-matrix
 assembly. With `grouped=False`, each active cell has its own temperature state,
@@ -154,16 +153,130 @@ different properties or state counts produce different results.
 
 ### Exterior Longwave and Shortwave Radiation
 
-For an exterior wall or window exposed to outdoor air, net outward emission is
-$E_i(T_i^4-T_{\mathrm{rad}}^4)$. Here, $E_i=\sigma\epsilon_i a_i$ is summed over
-the exposed surfaces of the corresponding group. $T_{\mathrm{rad}}^4$ is
-determined as a weighted average of the fourth powers of the known sky, ground,
-and outdoor-air temperatures. Therefore, $E_iT_i^4$ enters the diagonal of the
-radiation matrix on the left-hand side, while the known $E_iT_{\mathrm{rad}}^4$
-remains on the right-hand side. Absorbed and transmitted solar irradiance,
-**shortwave radiation, is also retained as a separate right-hand-side heat
-source**. Exterior heat sources are calculated in
-`ExteriorRadiationGeometry.forcing()` in
+For an exterior wall or window face exposed to outdoor air, radiation acts at
+the **outer physical surface** $T_s$, not directly at the wall cell center
+$T_w$. Let $G_w = 2 k_w A_f / \ell_w$ be the wall half-cell conductance from
+cell center to outer surface, $G_c = h_{\mathrm{out}} A_f$ the outdoor
+convective conductance, and $E = \sigma\epsilon A_f$ the exterior radiative
+coefficient. Balancing heat at the massless outer surface $T_s$,
+
+$$
+G_w(T_s - T_w) + G_c(T_s - T_{\mathrm{out}}) + E\left(T_s^4 - T_{\mathrm{rad}}^4\right) = Q_{\mathrm{sol,abs}},
+$$
+
+and linearizing $T_s^4$ with slope $s$ eliminates $T_s$ algebraically without
+adding a new state variable. Define the surface-to-cell transmission factor
+
+$$
+\phi = \frac{G_w}{G_w + G_c + sE} \in (0, 1).
+$$
+
+Substituting $T_s$ back into the heat flow into the wall cell center
+$q_{s\to w}=G_w(T_s-T_w)$ yields the effective cell-center boundary terms:
+
+$$
+G_{\mathrm{amb,eff}} = \phi G_c, \qquad
+E_{\mathrm{eff}} = \phi E, \qquad
+Q_{\mathrm{sol,eff}} = \phi Q_{\mathrm{sol,abs}}.
+$$
+
+When the wall is thick or insulating ($G_w \ll G_c + sE$), $\phi \ll 1$:
+absorbed solar heat and radiative sky cooling are properly attenuated by the
+half-cell wall resistance rather than bypassing it directly into the cell
+center. When the grid is refined ($\ell_w \to 0$, $G_w \to \infty$),
+$\phi \to 1$ and the classic cell-center form is recovered. Transmitted solar
+heat passing through glazing into indoor air or interior mass does not traverse
+the opaque wall half-cell and is retained unattenuated.
+
+### Interior Surface-Node ($T_s$) Algebraic Elimination
+
+The same half-cell bypass occurs on the **indoor** wall–air interface if indoor
+longwave radiation is evaluated at wall cell center $T_w$ and injected straight
+into cell $w$. On a coarse 0.50 m grid with a 2-cell (0.75 m) wall, skipping the
+indoor half-cell (0.25 m) omits one-third of the wall's thermal resistance from
+the radiative path.
+
+For each indoor wall or window face $k$ between wall cell $w_k$ and adjacent
+indoor air cell $a_k$, let $G_{w,k} = 2 k_{w,k} A_{f,k}/\ell_{w,k}$ be the wall
+half-cell conductance and $G_{a,k} = 2 k_{a,k} A_{f,k}/\ell_{a,k}$ the air
+half-cell (film) conductance. Without radiation, the face conductance is the
+series combination $G_{\mathrm{ser},k} = G_{w,k} G_{a,k}/(G_{w,k} + G_{a,k})$.
+Introducing a massless surface temperature $T_{s,k}$ at the wall–air boundary
+gives the surface energy balance
+
+$$
+G_{w,k}(T_{s,k} - T_{w_k}) + G_{a,k}(T_{s,k} - T_{a_k}) + q_{k,\mathrm{out}}^{\mathrm{LW}}(\mathbf{T}_s) = 0.
+$$
+
+Define the total surface conductance and conduction split fraction:
+
+$$
+G_{s,k} = G_{w,k} + G_{a,k}, \qquad
+\beta_k = \frac{G_{w,k}}{G_{s,k}} \in (0, 1), \qquad
+1 - \beta_k = \frac{G_{a,k}}{G_{s,k}}.
+$$
+
+Solving the surface balance for $T_{s,k}$ shows that
+$T_{s,k} = \bar{T}_k - q_{k,\mathrm{out}}^{\mathrm{LW}} / G_{s,k}$, where
+$\bar{T}_k = \beta_k T_{w_k} + (1-\beta_k) T_{a_k}$ is the conduction-weighted
+surface temperature (and for interior thermal mass nodes, $\beta_m = 1$,
+$G_{s,m} = \infty$, so $T_{s,m} = T_m$). Eliminating $T_{s,k}$ splits the net
+longwave leaving flux $q_{k,\mathrm{out}}^{\mathrm{LW}}$ across the interface:
+fraction $\beta_k$ is drawn from wall cell $w_k$ and fraction $1-\beta_k$ is
+drawn from adjacent air cell $a_k$, while leaving the series
+conduction/convection term $G_{\mathrm{ser},k}(T_{w_k} - T_{a_k})$ untouched.
+
+In the area-ratio enclosure matrix
+$R_{\mathrm{zone}} = \sigma[\operatorname{diag}(w) - w w^{\mathsf{T}}/\sum w]$,
+applying the Woodbury matrix identity (Schur complement of the massless surface
+nodes $\mathbf{T}_s$) yields an exact, symmetric, positive semi-definite
+surface-eliminated operator in the original cell-center variables $\mathbf{T}$
+with **zero new state variables**:
+
+$$
+R_{\mathrm{zone,eff}} = \underbrace{\sum_{k \in z} \sigma \tilde{w}_k \mathbf{p}_k \mathbf{p}_k^{\mathsf{T}}}_{L_{\mathrm{int},z}\text{ (local on existing wall–air edges)}}
+- \underbrace{\frac{\sigma}{\sum_{j \in z} \tilde{w}_j}
+\left(\sum_{k \in z} \tilde{w}_k \mathbf{p}_k\right)
+\left(\sum_{k \in z} \tilde{w}_k \mathbf{p}_k\right)^{\mathsf{T}}}_{F_{\mathrm{eff},z}^{\mathsf{T}} F_{\mathrm{eff},z}\text{ (rank-1 per room)}},
+$$
+
+where $\mathbf{p}_k = \beta_k \mathbf{e}_{w_k} + (1-\beta_k)\mathbf{e}_{a_k}$
+maps cell-center temperatures to $\bar{T}_k$, and the reduced radiative weight
+is
+
+$$
+\tilde{w}_k = \frac{w_k}{1 + \dfrac{s\sigma w_k}{G_{s,k}}}.
+$$
+
+Three structural properties make this formulation exact and fast across all
+solvers:
+
+1. **Exact energy conservation**: Every $\mathbf{p}_k$ sums to $1$, so
+    $R_{\mathrm{zone,eff}} \mathbf{1} = \mathbf{0}$ and
+    $\mathbf{1}^{\mathsf{T}} R_{\mathrm{zone,eff}} = \mathbf{0}^{\mathsf{T}}$.
+2. **Exact Galerkin grouping**: Because $L_{\mathrm{int},z}$ and
+    $F_{\mathrm{eff},z}$ are assembled from per-face vectors $\mathbf{p}_k$,
+    projecting onto group states satisfies
+    $P^{\mathsf{T}} R_{\mathrm{full}} P = R_{\mathrm{grouped}}$ to machine
+    precision.
+3. **Zero fill-in and preserved rank-1 structure**: Each
+    $\mathbf{p}_k \mathbf{p}_k^{\mathsf{T}}$ only touches $(w_k, w_k)$,
+    $(a_k, a_k)$, and the already-existing conduction edge $(w_k, a_k)$, so
+    $L_{\mathrm{int}}$ introduces no new sparse edges, and the room-wide
+    coupling remains strictly rank-1
+    ($F_{\mathrm{eff},z}^{\mathsf{T}} F_{\mathrm{eff},z}$).
+
+In iterative cell-center solvers (`SimulatorFlexibleGeometries`,
+`NumpyScipySimulator`, `CachedLUSimulator`, `JaxSimulator`,
+`JaxDeviceResidentSimulator`, `TFSimulator`, `TFDeviceResidentSimulator`, and
+`TFCoupledInteriorMassSimulator`), the same surface balance is solved per step
+via `ExteriorRadiationForcing.surface_air_terms()` and
+`Building.get_longwave_interior_grid_terms()` (with 2-step secant/Newton updates
+for exact nonlinear $T_s$). In `grouped_heat_balance.py`, the exterior $\phi$
+attenuation and interior Woodbury operator
+$R_{\mathrm{int}} = L_{\mathrm{int}} - F_{\mathrm{eff}}^{\mathsf{T}} F_{\mathrm{eff}}$
+are assembled directly into `HeatBalance`. Exterior heat sources are calculated
+in `ExteriorRadiationGeometry.forcing()` in
 `smart_control/simulator/building_radiation_utils.py`.
 
 ## 4. Deriving Longwave Linearization from the Heat Balance
@@ -716,17 +829,21 @@ coefficient requires preparing the matrix again for that value. Basic use of the
 linear model and the paths to new comparison results are documented in
 `benchmarks/grouped_jax_study/README.md`.
 
-Rather than multiplying directly by the room radiation matrix, JAX CG uses each
-zone's $w$ to construct vectors
-$W_z=\sqrt{\sigma/\sum_{i\in z} w_i}\,w^{\mathsf{T}}$. Placing each $W_z$ at the
-full-state indices gives a matrix $W$ such that
-$Rx=\operatorname{diag}(r)x-W^{\mathsf{T}}(Wx)$. Here, $r$ is the sum of the
-indoor-emission and exterior-longwave diagonal terms. `grouped_heat_balance.py`
-constructs these arguments, and `_make_device_step()` in
-`grouped_jax_simulator.py` applies them. The indices and coefficients of the
-short sparse rows are also prepared once; CG reads and multiplies neighbor
-values. While using the same linear system, this reduces the cost of repeatedly
-traversing every pair of radiating surfaces in each room on the full grid.
+Rather than multiplying directly by the dense room radiation matrix, JAX CG uses
+the surface-eliminated decomposition
+$Rx = L_{\mathrm{int}} x + \operatorname{diag}(r_{\mathrm{ext}})x - W^{\mathsf{T}}(Wx)$,
+where each zone's rank-1 row is
+$W_z = \sqrt{\sigma/\sum_{j\in z} \tilde{w}_j}\,\sum_{k\in z} \tilde{w}_k \mathbf{p}_k^{\mathsf{T}}$,
+$r_{\mathrm{ext}}$ is the $\phi$-attenuated exterior-longwave diagonal, and
+$L_{\mathrm{int}}$ (`radiation_local`) contains the local
+$\mathbf{p}_k \mathbf{p}_k^{\mathsf{T}}$ terms on existing wall–air faces.
+Because $L_{\mathrm{int}}$ introduces no new graph edges beyond `conduction`,
+`_make_device_step()` in `grouped_jax_simulator.py` folds
+$A_0 + s L_{\mathrm{int}} + s \operatorname{diag}(r_{\mathrm{ext}})$ into a
+single padded-gather sparse operator (`local_system`) inside the CG inner loop,
+avoiding any CSR fallback while keeping the exact same linear system and
+eliminating the cost of traversing every pair of radiating surfaces in each
+room.
 
 ### State Counts and Results in the Current Benchmark
 
@@ -737,18 +854,17 @@ directory, while a separate process in `eplus_env.py` runs the EnergyPlus
 environment.
 
 In the saved 100-zone, 0.50 m office results, the temperature states including
-air, walls, windows, and interior thermal mass number **18,101** for the full
-grid and **621** for the grouped grid. Each run's `summary.json` also records
+air, walls, windows, and interior thermal mass number **18,509** for the full
+grid and **789** for the grouped grid. Each run's `summary.json` also records
 the two models' `thermal_node_count` and `mass_node_count`. The full grid gives
 each active air cell its own mass state, whereas the grouped grid combines mass
 states by air group.
 
-In the CPU and GPU reports replaying the same 7 days of diffuser heat input, the
-grouped-linear versus full-nonlinear zone-temperature mean absolute error was
-**0.1022 K**, and the maximum error was **0.5597 K**. These are measurements for
-the saved scenario, not error bounds for other floor plans, weather conditions,
-or controls. Timings by run date and device are provided in
-`results/cpu/REPORT.md` and `results/gpu/REPORT.md`.
+In the report replaying the same 7 days of diffuser heat input
+(`results/physics_matched_2cv/REPORT.md`), the grouped-linear versus
+full-nonlinear zone-temperature mean absolute error was **0.0292 K**, and the
+maximum error was **0.2269 K**. These are measurements for the saved scenario,
+not error bounds for other floor plans, weather conditions, or controls.
 
 If the current step does not meet the configured convergence conditions,
 `finite_differences_timestep()` raises an error. The final solve count and
@@ -784,15 +900,15 @@ multiplication smaller, whereas refining the grid and adding many wall states
 increase both computation and memory.
 
 The actual assembled matrices in the 100-zone, 0.50 m example were also
-inspected. $P$ contained **10,101** nonzeros, one per active cell; the
-$521\times521$ conduction/storage matrix contained **2,521**; and the
-$621\times621$ matrix $M$, including mass and linear longwave radiation,
-contained **5,573 nonzeros (1.45% of all entries)**. These counts are before LU
-factorization.
+inspected for the current model. $P$ contains **10,509** nonzeros, one per
+active cell; the $789\times789$ conduction/storage matrix, including mass,
+contains **3,653**; and the $789\times789$ matrix $M$, including mass and linear
+longwave radiation, contains **6,405 nonzeros (1.03% of all entries)**. These
+counts are before LU factorization.
 
 In the common scenario used at that time, wall/window properties, areas, the
 5-minute interval, and the outdoor convective coefficient were fixed, while
 weather and HVAC heat inputs on the right-hand side were varied. Computation
-times and state counts by grid are in `results/cpu/REPORT.md`, the group map is
-in `LUMPED_MODEL.md`, and the code and commands used by the previous execution
-path are in `README.md`.
+times and state counts are in `results/physics_matched_2cv/REPORT.md`, the group
+map is in `LUMPED_MODEL.md`, and the code and commands used by the previous
+execution path are in `README.md`.

@@ -241,9 +241,8 @@ class JaxSimulator(simulator_flexible_floor_plan.SimulatorFlexibleGeometries):
       input_q: jax.Array,
       storage_per_volume: jax.Array,
       mass_temperature: jax.Array,
-      radiation_coefficient: jax.Array,
-      radiation_driving: jax.Array,
-      radiation_is_wall: jax.Array,
+      lwx_coeff_grid: jax.Array,
+      lwx_driving_grid: jax.Array,
       ambient_temperature: jax.Array,
       convection_coefficient: jax.Array,
       exterior_forcing: (
@@ -287,35 +286,17 @@ class JaxSimulator(simulator_flexible_floor_plan.SimulatorFlexibleGeometries):
         + neighbor_flow
     )
     if exterior_forcing is not None:
-      coefficient, driving = exterior_forcing.linearized_air_terms(
-          temperature_estimates, previous_temperature
+      coefficient, driving = exterior_forcing.surface_air_terms(
+          temperature_estimates,
+          ambient_temperature,
+          convection_coefficient,
+          previous_temperature,
       )
       diagonal += coefficient
       rhs += driving
 
-    # Interior walls take the exchange coefficient on their own diagonal; an
-    # interior mass node radiates at its mass temperature, so it stays
-    # explicit in the air CV sharing its coordinates.
-    radiation_index = static['radiation_index']
-    has_radiation = radiation_index >= 0
-    gather_index = jnp.maximum(radiation_index, 0)
-    coefficient = radiation_coefficient[gather_index]
-    driving = radiation_driving[gather_index]
-    is_wall = radiation_is_wall[gather_index]
-    radiation_area = static['radiation_area']
-    implicit = has_radiation & is_wall
-    explicit = has_radiation & ~is_wall
-    diagonal += jnp.where(implicit, coefficient * radiation_area, 0.0)
-    rhs += jnp.where(
-        implicit,
-        (driving - coefficient * previous_temperature) * radiation_area,
-        0.0,
-    )
-    rhs += jnp.where(
-        explicit,
-        (driving - coefficient * mass_temperature) * radiation_area,
-        0.0,
-    )
+    diagonal += lwx_coeff_grid
+    rhs += lwx_driving_grid - lwx_coeff_grid * previous_temperature
 
     exterior = static['exterior']
     diagonal = jnp.where(exterior, 1.0, diagonal)
@@ -409,12 +390,30 @@ class JaxSimulator(simulator_flexible_floor_plan.SimulatorFlexibleGeometries):
   ) -> building_radiation_utils.ExteriorRadiationForcing | None:
     if forcing is None:
       return None
-    air_gain, emission, mass_gain, radiant_temperature = forcing
     return building_radiation_utils.ExteriorRadiationForcing(
-        shortwave_air_gain=jnp.asarray(air_gain.ravel(), dtype=self._dtype),
-        emission=jnp.asarray(emission.ravel(), dtype=self._dtype),
-        mass_gain=jnp.asarray(mass_gain.ravel(), dtype=self._dtype),
-        radiant_temperature=jnp.asarray(radiant_temperature, dtype=self._dtype),
+        shortwave_air_gain=jnp.asarray(
+            forcing.shortwave_air_gain.ravel(), dtype=self._dtype
+        ),
+        emission=jnp.asarray(forcing.emission.ravel(), dtype=self._dtype),
+        mass_gain=jnp.asarray(forcing.mass_gain.ravel(), dtype=self._dtype),
+        radiant_temperature=jnp.asarray(
+            forcing.radiant_temperature, dtype=self._dtype
+        ),
+        exposed_area=(
+            jnp.asarray(forcing.exposed_area.ravel(), dtype=self._dtype)
+            if forcing.exposed_area is not None
+            else None
+        ),
+        wall_conductance=(
+            jnp.asarray(forcing.wall_conductance.ravel(), dtype=self._dtype)
+            if forcing.wall_conductance is not None
+            else None
+        ),
+        exposed_mask=(
+            jnp.asarray(forcing.exposed_mask.ravel(), dtype=self._dtype)
+            if forcing.exposed_mask is not None
+            else None
+        ),
     )
 
   def update_temperature_estimates(
@@ -431,18 +430,12 @@ class JaxSimulator(simulator_flexible_floor_plan.SimulatorFlexibleGeometries):
     dtype = self._dtype
 
     if getattr(building, 'include_radiative_heat_transfer', False):
-      (
-          radiation_coefficient,
-          radiation_driving,
-          radiation_is_wall,
-      ) = building.get_longwave_interior_radiative_exchange_terms(
-          temperature_estimates
+      lwx_coeff_grid, lwx_driving_grid = (
+          building.get_longwave_interior_grid_terms(temperature_estimates)
       )
     else:
-      # A single unused entry keeps the gather in `_solve` well defined.
-      radiation_coefficient = np.zeros(1)
-      radiation_driving = np.zeros(1)
-      radiation_is_wall = np.zeros(1, dtype=bool)
+      lwx_coeff_grid = np.zeros(shape)
+      lwx_driving_grid = np.zeros(shape)
 
     if getattr(building, 'include_interior_mass', False):
       mass_temperature = building.interior_mass_temp
@@ -462,9 +455,8 @@ class JaxSimulator(simulator_flexible_floor_plan.SimulatorFlexibleGeometries):
                 building.density * building.heat_capacity / self._time_step_sec
             ),
             _flat(mass_temperature),
-            jnp.asarray(radiation_coefficient, dtype=dtype),
-            jnp.asarray(radiation_driving, dtype=dtype),
-            jnp.asarray(radiation_is_wall, dtype=bool),
+            _flat(lwx_coeff_grid),
+            _flat(lwx_driving_grid),
             jnp.asarray(ambient_temperature, dtype=dtype),
             jnp.asarray(convection_coefficient, dtype=dtype),
             self._jax_exterior_forcing(self._exterior_forcing),

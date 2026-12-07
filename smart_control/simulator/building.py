@@ -1233,6 +1233,7 @@ class FloorPlanBasedBuilding(BaseSimulatorBuilding):
         )
         self.interior_wall_vf_by_enclosure = (self.interior_wall_vf,)
         self.ifa_inv_by_enclosure = (self.ifa_inv,)
+      self._build_interior_surface_coupling()
 
     else:
       self.view_factor_method = None
@@ -1247,6 +1248,130 @@ class FloorPlanBasedBuilding(BaseSimulatorBuilding):
       self._tau = None
       self.ifa_inv = None
       self.ifa_inv_by_enclosure = ()
+      self.lwx_node_flat_indices = None
+      self.lwx_is_wall_node = None
+      self.lwx_surface_g_surf = None
+      self.lwx_surface_wall_beta = None
+      self.lwx_surface_air_flat_indices = None
+      self.lwx_surface_air_weights = None
+
+  def _build_interior_surface_coupling(self):
+    """Precomputes wall-air face geometry for interior surface elimination."""
+    lwx_flat = np.ravel(self.lwx_index)
+    node_count = int(np.max(lwx_flat)) + 1
+    node_flat = np.empty(node_count, dtype=np.int64)
+    node_flat[lwx_flat[lwx_flat >= 0]] = np.flatnonzero(lwx_flat >= 0)
+    if self.include_interior_mass:
+      is_wall = ~np.ravel(self.interior_mass_mask)[node_flat]
+    else:
+      is_wall = np.ones(node_count, dtype=bool)
+
+    delta_x = self.cv_size_cm / 100.0
+    rows_count, cols_count = self.indexed_floor_plan.shape
+    air_value = constants.INTERIOR_SPACE_VALUE_IN_FUNCTION
+
+    air_flat = np.zeros((node_count, 4), dtype=np.int64)
+    wall_lengths = np.zeros((node_count, 4), dtype=np.float64)
+    air_lengths = np.zeros((node_count, 4), dtype=np.float64)
+    air_mask = np.zeros((node_count, 4), dtype=bool)
+
+    for idx in range(node_count):
+      if not is_wall[idx]:
+        continue
+      r, c = divmod(int(node_flat[idx]), cols_count)
+      neighbors = {tuple(n) for n in self.neighbors[r][c]}
+      u_w = (
+          delta_x / 2.0
+          if ((r, c - 1) not in neighbors or (r, c + 1) not in neighbors)
+          else delta_x
+      )
+      v_w = (
+          delta_x / 2.0
+          if ((r - 1, c) not in neighbors or (r + 1, c) not in neighbors)
+          else delta_x
+      )
+
+      slot = 0
+      for dr, dc in building_radiation_utils.FOUR_CONNECTED_DIRECTIONS:
+        nr, nc = r + dr, c + dc
+        if (
+            0 <= nr < rows_count
+            and 0 <= nc < cols_count
+            and self.indexed_floor_plan[nr, nc] == air_value
+        ):
+          horizontal = dc != 0
+          l_w = u_w if horizontal else v_w
+          a_neighbors = {tuple(n) for n in self.neighbors[nr][nc]}
+          l_a = (
+              delta_x / 2.0
+              if (
+                  horizontal
+                  and (
+                      (nr, nc - 1) not in a_neighbors
+                      or (nr, nc + 1) not in a_neighbors
+                  )
+              )
+              or (
+                  not horizontal
+                  and (
+                      (nr - 1, nc) not in a_neighbors
+                      or (nr + 1, nc) not in a_neighbors
+                  )
+              )
+              else delta_x
+          )
+          air_flat[idx, slot] = nr * cols_count + nc
+          wall_lengths[idx, slot] = l_w
+          air_lengths[idx, slot] = l_a
+          air_mask[idx, slot] = True
+          slot += 1
+
+    self.lwx_node_flat_indices = node_flat
+    self.lwx_is_wall_node = is_wall
+    self.lwx_surface_air_flat_indices = air_flat
+    self._lwx_surface_wall_lengths = wall_lengths
+    self._lwx_surface_air_lengths = air_lengths
+    self._lwx_surface_air_mask = air_mask
+
+  def get_interior_surface_coupling(
+      self,
+  ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Computes `(g_surf, wall_beta, air_weights)` from current conductivity."""
+    k_flat = np.asarray(self.conductivity, dtype=np.float64).ravel()
+    mask = self._lwx_surface_air_mask
+    count = np.sum(mask, axis=1)
+    has_air = self.lwx_is_wall_node & (count > 0)
+
+    k_w = k_flat[self.lwx_node_flat_indices][:, None]
+    k_a = k_flat[self.lwx_surface_air_flat_indices]
+    gw_slots = np.where(
+        mask,
+        2.0 * k_w / np.where(mask, self._lwx_surface_wall_lengths, 1.0),
+        0.0,
+    )
+    ga_slots = np.where(
+        mask,
+        2.0 * k_a / np.where(mask, self._lwx_surface_air_lengths, 1.0),
+        0.0,
+    )
+    safe_count = np.where(has_air, count, 1.0)
+    gw_mean = np.sum(gw_slots, axis=1) / safe_count
+    ga_sum = np.sum(ga_slots, axis=1)
+    ga_mean = ga_sum / safe_count
+    g_total = gw_mean + ga_mean
+    safe_total = np.where(has_air, g_total, 1.0)
+
+    g_surf = np.where(has_air, g_total, 0.0)
+    wall_beta = np.where(
+        has_air, gw_mean / safe_total, np.where(self.lwx_is_wall_node, 1.0, 0.0)
+    )
+    safe_ga_sum = np.where(has_air, ga_sum, 1.0)
+    air_weights = np.where(
+        mask,
+        ((1.0 - wall_beta) / safe_ga_sum)[:, None] * ga_slots,
+        0.0,
+    )
+    return g_surf, wall_beta, air_weights
 
   def _assign_interior_mass_properties(
       self,
@@ -1585,3 +1710,117 @@ class FloorPlanBasedBuilding(BaseSimulatorBuilding):
       coefficient[enclosure_indices] = enclosure_coefficient
       driving[enclosure_indices] = enclosure_driving
     return coefficient, driving, is_wall_node
+
+  def get_longwave_interior_grid_terms(
+      self,
+      temperature_estimates: np.ndarray,
+      mass_temperature: np.ndarray | None = None,
+  ) -> tuple[np.ndarray, np.ndarray]:
+    """Returns surface-node-eliminated interior longwave (coeff, driving) grids.
+
+    Eliminates the massless interior wall surface temperature T_s between each
+    radiating wall CV and its adjacent indoor air CV(s), so interior longwave
+    radiation passes through the inner half-cell wall resistance rather than
+    injecting directly into the wall cell center.
+
+    Returns:
+      Pair `(coeff_grid, driving_grid)` with shape `temperature_estimates.shape`
+      in W/K and W respectively, such that net radiative power entering cell
+      `(r, c)` is `driving_grid[r, c] - coeff_grid[r, c] * T[r, c]`.
+    """
+    shape = temperature_estimates.shape
+    t_flat = np.asarray(temperature_estimates, dtype=np.float64).ravel()
+    node_flat = self.lwx_node_flat_indices
+    is_wall = self.lwx_is_wall_node
+    g_surf, beta, air_weights = self.get_interior_surface_coupling()
+    air_flat = self.lwx_surface_air_flat_indices
+
+    if self.include_interior_mass:
+      mass_arr = (
+          self.interior_mass_temp
+          if mass_temperature is None
+          else mass_temperature
+      )
+      mass_flat = np.asarray(mass_arr, dtype=np.float64).ravel()
+    else:
+      mass_flat = np.zeros_like(t_flat)
+
+    # Bare (no-radiation) surface temperature for wall nodes; mass T for mass.
+    wall_t = t_flat[node_flat]
+    air_contrib = np.sum(air_weights * t_flat[air_flat], axis=1)
+    t_bare = np.where(
+        is_wall, beta * wall_t + air_contrib, mass_flat[node_flat]
+    )
+    has_surf = is_wall & (g_surf > 0.0)
+
+    def _eval_enclosures(node_t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+      c_all = np.zeros_like(node_t)
+      g_all = np.zeros_like(node_t)
+      for enclosure_indices, ifa_inv in zip(
+          self.radiative_enclosure_indices, self.ifa_inv_by_enclosure
+      ):
+        c_e, g_e = building_radiation_utils.calculate_radiative_exchange_terms(
+            node_t[enclosure_indices], ifa_inv
+        )
+        c_all[enclosure_indices] = c_e
+        g_all[enclosure_indices] = g_e
+      return c_all, g_all
+
+    # Solve surface temperatures T_s via two fast secant updates.
+    t_s = t_bare.copy()
+    for _ in range(2):
+      coeff, driving = _eval_enclosures(t_s)
+      safe_denom = np.where(has_surf, g_surf + coeff, 1.0)
+      t_s = np.where(has_surf, (g_surf * t_bare + driving) / safe_denom, t_s)
+    coeff, driving = _eval_enclosures(t_s)
+
+    scale = np.where(
+        has_surf, g_surf / np.where(has_surf, g_surf + coeff, 1.0), 1.0
+    )
+    c_eff = coeff * scale
+    q_lwx = driving - coeff * t_s
+
+    area = (self.cv_size_cm / 100.0) * (self.floor_height_cm / 100.0)
+    coeff_grid = np.zeros(t_flat.size, dtype=np.float64)
+    driving_grid = np.zeros(t_flat.size, dtype=np.float64)
+
+    # Wall share: beta * q_lwx * A, kept diagonally dominant via beta*c_eff.
+    wall_nodes = np.flatnonzero(is_wall)
+    if wall_nodes.size:
+      w_cells = node_flat[wall_nodes]
+      w_beta = beta[wall_nodes]
+      w_ceff = c_eff[wall_nodes]
+      w_qlwx = q_lwx[wall_nodes]
+      np.add.at(coeff_grid, w_cells, (w_beta * w_ceff) * area)
+      np.add.at(
+          driving_grid,
+          w_cells,
+          (w_beta * (w_qlwx + w_ceff * t_flat[w_cells])) * area,
+      )
+      # Adjacent indoor air neighbor shares: alpha_k * q_lwx * A.
+      for slot in range(4):
+        alpha = air_weights[wall_nodes, slot]
+        active = alpha > 0.0
+        if not np.any(active):
+          continue
+        a_cells = air_flat[wall_nodes[active], slot]
+        a_alpha = alpha[active]
+        a_ceff = w_ceff[active]
+        a_qlwx = w_qlwx[active]
+        np.add.at(coeff_grid, a_cells, (a_alpha * a_ceff) * area)
+        np.add.at(
+            driving_grid,
+            a_cells,
+            (a_alpha * (a_qlwx + a_ceff * t_flat[a_cells])) * area,
+        )
+
+    # Interior mass nodes radiate at mass temperature, depositing explicit flux.
+    mass_nodes = np.flatnonzero(~is_wall)
+    if mass_nodes.size:
+      m_cells = node_flat[mass_nodes]
+      m_flux = (
+          driving[mass_nodes] - coeff[mass_nodes] * mass_flat[m_cells]
+      ) * area
+      np.add.at(driving_grid, m_cells, m_flux)
+
+    return coeff_grid.reshape(shape), driving_grid.reshape(shape)

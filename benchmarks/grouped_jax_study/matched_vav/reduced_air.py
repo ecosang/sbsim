@@ -154,8 +154,8 @@ class ReducedAirSimulator(cached_lu_simulator.CachedLUSimulator):
     )
     matrix = s['matrix']
     if self._exterior_forcing is not None:
-      coefficient, driving = self._exterior_forcing.linearized_air_terms(
-          temperature_estimates
+      coefficient, driving = self._exterior_forcing.surface_air_terms(
+          temperature_estimates, ambient_temperature, convection_coefficient
       )
       rhs_fine += driving.ravel()[active]
       diagonal = np.bincount(groups, weights=coefficient.ravel()[active])
